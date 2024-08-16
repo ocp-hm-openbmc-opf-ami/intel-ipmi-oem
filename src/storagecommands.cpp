@@ -1443,8 +1443,8 @@ ipmi::Cc getFruSdrs(ipmi::Context::ptr& ctx, size_t index,
                 return false;
             }
 
-            // Integer fields added via Entity-Manager json are
-            // uint64_ts by default.
+            // Integer fields added via Entity-Manager json are uint64_ts by
+            // default.
             auto findBus = findFruDevice->second.find("Bus");
             auto findAddress = findFruDevice->second.find("Address");
 
@@ -1459,8 +1459,8 @@ ipmi::Cc getFruSdrs(ipmi::Context::ptr& ctx, size_t index,
                 return false;
             }
 
-            // At this point we found the device entry and should
-            // return true.
+            // At this point we found the device entry and should return
+            // true.
             auto findIpmiDevice = entry.second.find(
                 "xyz.openbmc_project.Inventory.Decorator.Ipmi");
             if (findIpmiDevice != entry.second.end())
