@@ -3,26 +3,23 @@ project(
     'cpp',
     version: '0.1',
     meson_version: '>=1.1.1',
-    default_options: [
-        'werror=true',
-        'warning_level=3',
-        'cpp_std=c++23',
-    ])
+    default_options: ['werror=true', 'warning_level=3', 'cpp_std=c++23'],
+)
 
 # Project Arguments
 all_args = [
-        '-DBOOST_ERROR_CODE_HEADER_ONLY',
-        '-DBOOST_SYSTEM_NO_DEPRECATED',
-        '-DBOOST_ALL_NO_LIB',
-        '-DBOOST_NO_RTTI',
-        '-DBOOST_NO_TYPEID',
-        '-DBOOST_ASIO_DISABLE_THREADS',
-        '-DBOOST_COROUTINES_NO_DEPRECATION_WARNING',
-        '-DBMC_VALIDATION_UNSECURE_FEATURE',
-        '-DUSING_ENTITY_MANAGER_DECORATORS',
-        '-Wno-psabi',
-        '-Wno-pedantic',
-    ]
+    '-DBOOST_ERROR_CODE_HEADER_ONLY',
+    '-DBOOST_SYSTEM_NO_DEPRECATED',
+    '-DBOOST_ALL_NO_LIB',
+    '-DBOOST_NO_RTTI',
+    '-DBOOST_NO_TYPEID',
+    '-DBOOST_ASIO_DISABLE_THREADS',
+    '-DBOOST_COROUTINES_NO_DEPRECATION_WARNING',
+    '-DBMC_VALIDATION_UNSECURE_FEATURE',
+    '-DUSING_ENTITY_MANAGER_DECORATORS',
+    '-Wno-psabi',
+    '-Wno-pedantic',
+]
 
 feature_map = {
     'intel-pfr': '-DINTEL_PFR_ENABLED',
@@ -42,16 +39,14 @@ add_project_arguments(
   language: 'cpp')
 
 foreach option_key, option_value : feature_map
-    if(get_option(option_key).allowed())
-        summary(option_key,option_value, section : 'Enabled Features')
-        add_project_arguments(option_value,language:'cpp')
+    if (get_option(option_key).allowed())
+        summary(option_key, option_value, section: 'Enabled Features')
+        add_project_arguments(option_value, language: 'cpp')
     endif
 endforeach
 
 cpp = meson.get_compiler('cpp')
-add_project_arguments(
-    cpp.get_supported_arguments(all_args),
-    language : 'cpp')
+add_project_arguments(cpp.get_supported_arguments(all_args), language: 'cpp')
 
 if get_option('tests').enabled()
     add_project_arguments(
@@ -87,14 +82,13 @@ endif
 boost_process_dep = dependency('boost', modules: ['process'])
 
 
-tinyxml_dep = dependency('tinyxml2',
-        default_options: ['tests=false'],
-        include_type: 'system',
+tinyxml_dep = dependency(
+    'tinyxml2',
+    default_options: ['tests=false'],
+    include_type: 'system',
 )
 
-gpio_dep = dependency('libgpiodcxx',
-            default_options: ['bindings=cxx'],
-            )
+gpio_dep = dependency('libgpiodcxx', default_options: ['bindings=cxx'])
 
 zinteloemcmds_pre = declare_dependency(
     include_directories: root_inc,
@@ -109,32 +103,33 @@ zinteloemcmds_pre = declare_dependency(
         sdbusplus_dep,
         tinyxml_dep,
         userlayer_dep,
-    ])
+    ],
+)
 
 prog_python = import('python').find_installation('python3')
 generate_allowlist_script = files('generate-allowlist.py')
 ipmiallowlist = custom_target(
-        'ipmi-allowlist.hpp',
-        input: [generate_allowlist_script, 'ipmi-allowlist.conf' ],
-        output: 'ipmi-allowlist.hpp',
-        command: [ prog_python, '@INPUT0@', '@INPUT1@', '@OUTPUT@' ],
-        )
+    'ipmi-allowlist.hpp',
+    input: [generate_allowlist_script, 'ipmi-allowlist.conf'],
+    output: 'ipmi-allowlist.hpp',
+    command: [prog_python, '@INPUT0@', '@INPUT1@', '@OUTPUT@'],
+)
 
 generate_allowlist_script = files('generate-allowlist.py')
 ipmisyslock = custom_target(
-        'ipmi-systemlock.hpp',
-        input: [generate_allowlist_script, 'ipmi-systemlock.conf'],
-        output: 'ipmi-systemlock.hpp',
-        command: [ prog_python, '@INPUT0@', '@INPUT1@', '@OUTPUT@' ],
-        )
+    'ipmi-systemlock.hpp',
+    input: [generate_allowlist_script, 'ipmi-systemlock.conf'],
+    output: 'ipmi-systemlock.hpp',
+    command: [prog_python, '@INPUT0@', '@INPUT1@', '@OUTPUT@'],
+)
 
 generate_allowlist_script = files('generate-allowlist.py')
 ipmiblocklist = custom_target(
-        'ipmi-blocklist.hpp',
-        input: [generate_allowlist_script, 'ipmi-blocklist.conf'],
-        output: 'ipmi-blocklist.hpp',
-        command: [ prog_python, '@INPUT0@', '@INPUT1@', '@OUTPUT@' ],
-        )
+    'ipmi-blocklist.hpp',
+    input: [generate_allowlist_script, 'ipmi-blocklist.conf'],
+    output: 'ipmi-blocklist.hpp',
+    command: [prog_python, '@INPUT0@', '@INPUT1@', '@OUTPUT@'],
+)
 
 zinteloemcmds_src = [
     'src/oemcommands.cpp',
@@ -167,7 +162,8 @@ zinteloemcmds_lib = library(
     version: meson.project_version(),
     override_options: ['b_lundef=false'],
     install: true,
-    install_dir: get_option('libdir') / 'ipmid-providers')
+    install_dir: get_option('libdir') / 'ipmid-providers',
+)
 
 if get_option('tests').allowed()
     subdir('tests')
