@@ -1840,7 +1840,7 @@ ipmi_ret_t ipmiOEMCfgHostSerialPortSpeed(
                 "CfgHostSerial: invalid input len!",
                 phosphor::logging::entry("LEN=%d", *dataLen));
         }
-        return IPMI_CC_REQ_DATA_LEN_INVALID;
+        return ipmi::ccReqDataLenInvalid;
     }
 
     switch (req->command)
@@ -1893,7 +1893,7 @@ ipmi_ret_t ipmiOEMCfgHostSerialPortSpeed(
                         phosphor::logging::log<phosphor::logging::level::ERR>(
                             "CfgHostSerial:: error on read env");
                     }
-                    return IPMI_CC_UNSPECIFIED_ERROR;
+                    return ipmi::ccUnspecifiedError;
                 }
                 try
                 {
@@ -1945,7 +1945,7 @@ ipmi_ret_t ipmiOEMCfgHostSerialPortSpeed(
                     phosphor::logging::log<phosphor::logging::level::ERR>(
                         "CfgHostSerial: invalid input!");
                 }
-                return IPMI_CC_INVALID_FIELD_REQUEST;
+                return ipmi::ccInvalidFieldRequest;
             }
 
             boost::process::v1::child c1(fwSetEnvCmd, fwHostSerailCfgEnvName,
@@ -1960,7 +1960,7 @@ ipmi_ret_t ipmiOEMCfgHostSerialPortSpeed(
                         "CfgHostSerial:: error on execute",
                         phosphor::logging::entry("EXECUTE=%s", fwGetEnvCmd));
                 }
-                return IPMI_CC_UNSPECIFIED_ERROR;
+                return ipmi::ccUnspecifiedError;
             }
             break;
         }
