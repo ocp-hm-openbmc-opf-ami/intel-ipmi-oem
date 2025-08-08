@@ -49,7 +49,7 @@ static constexpr const char* associationIntf =
 static constexpr const char* softwareBmcFunctionalPath =
     "/xyz/openbmc_project/software/bmc/functional";
 static constexpr const char* softwareFunctionalPath =
-    "/xyz/openbmc_project/software/functional";
+    "/xyz/openbmc_project/software/bmc/functional";
 
 static constexpr const char* currentBmcStateProp = "CurrentBMCState";
 static constexpr const char* bmcStateReadyStr =
