@@ -937,7 +937,7 @@ ipmi::RspType<message::Payload> ipmiOEMGetPayload(
     // Validate the Payload Type
     constexpr size_t payloadInfoSize =
         sizeof(gNVOOBdata.payloadInfo) / sizeof(gNVOOBdata.payloadInfo[0]);
-    if (payloadType >= payloadInfoSize)
+    if (payloadType >= maxPayloadSupported || payloadType >= payloadInfoSize)
     {
         return ipmi::responseInvalidFieldRequest();
     }
