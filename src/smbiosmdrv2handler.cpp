@@ -1359,7 +1359,7 @@ ipmi::RspType<uint8_t, uint16_t> cmd_mdr2_data_start(
     else
     {
         phosphor::logging::log<phosphor::logging::level::ERR>(
-            "Canot lock smbios");
+            "Cannot lock smbios");
         return ipmi::responseUnspecifiedError();
     }
 
