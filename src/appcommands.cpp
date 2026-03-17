@@ -375,10 +375,20 @@ ipmi::RspType<std::array<uint8_t, 16>> ipmiAppGetSystemGuid(
 {
     static constexpr auto uuidInterface = "xyz.openbmc_project.Common.UUID";
     static constexpr auto uuidProperty = "UUID";
+    static constexpr auto uuidSubtree = "/xyz/openbmc_project/control/host0";
+    static constexpr auto uuidMatch = "systemGUID";
+    // Get the DBus object implementing the UUID interface
     ipmi::DbusObjectInfo objectInfo{};
-    boost::system::error_code ec = ipmi::getDbusObject(
-        ctx, uuidInterface, "/xyz/openbmc_project/control", "systemGUID",
-        objectInfo);
+    boost::system::error_code ec =
+        ipmi::getDbusObject(ctx, uuidInterface, uuidSubtree, uuidMatch,
+                            objectInfo);
+
+    if (ec)
+    {
+        ec = ipmi::getDbusObject(ctx, uuidInterface,
+                                 "/xyz/openbmc_project/control", uuidMatch,
+                                 objectInfo);
+    }
 
     if (ec)
     {
