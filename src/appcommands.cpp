@@ -234,10 +234,13 @@ std::optional<MetaRevision> convertIntelVersion(std::string& s)
 
     auto fillRev = [&](const std::string& platform, int majIdx, int minIdx,
                        int buildIdx, int hashIdx,
-                       int metaIdx) -> std::optional<MetaRevision> {
+                       int metaIdx,
+                       std::optional<int> majorOverride = std::nullopt)
+        -> std::optional<MetaRevision> {
         try
         {
-            int major = std::stoi(results[majIdx]);
+            int major =
+                majorOverride ? *majorOverride : std::stoi(results[majIdx]);
             int minor = std::stoi(results[minIdx]);
             int buildNo = std::stoi(results[buildIdx]);
 
@@ -301,7 +304,10 @@ std::optional<MetaRevision> convertIntelVersion(std::string& s)
     {
         if (results.size() == intelVersionMatchCount)
         {
-            return fillRev(results[1], 2, 3, 4, 6, 5);
+            std::string majorVer = results[2].str();
+            // Take only the last two digits of the major version
+            int majorVal = std::stoi(majorVer.substr(majorVer.size() - 2));
+            return fillRev(results[1], 2, 3, 4, 6, 5, majorVal);
         }
     }
 
