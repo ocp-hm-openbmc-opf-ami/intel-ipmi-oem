@@ -3861,6 +3861,7 @@ ipmi::RspType<> ipmiPefSetConfParamCmd(uint8_t ParamSelector,
                 // Update the specific index
                 // Note: FilterConfig (entryData[1]) is kept as-is from current
                 // value
+                filterConfig[arrayIndex] = entryData.at(1);
                 evtFilterAction[arrayIndex] = entryData.at(2);
                 alertPolicyNum[arrayIndex] = entryData.at(3);
                 eventSeverity[arrayIndex] = entryData.at(4);
@@ -3871,8 +3872,8 @@ ipmi::RspType<> ipmiPefSetConfParamCmd(uint8_t ParamSelector,
                 eventTrigger[arrayIndex] = entryData.at(9);
 
                 uint16_t offsetMask =
-                    (static_cast<uint16_t>(entryData.at(10)) << 8) |
-                    static_cast<uint16_t>(entryData.at(11));
+                    (static_cast<uint16_t>(entryData.at(10)) |
+                     (static_cast<uint16_t>(entryData.at(11)) << 8));
                 eventData1OffsetMask[arrayIndex] = offsetMask;
 
                 eventData1ANDMask[arrayIndex] = entryData.at(12);
