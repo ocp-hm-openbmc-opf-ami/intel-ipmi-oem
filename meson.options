@@ -9,3 +9,4 @@ option('configurable-fru', type: 'boolean', value:false, description: 'Configura
 option('apisensor', type: 'feature', value: 'disabled', description: 'Enables APISensor Support.',)
 option('static-sensor-number', type: 'feature', value: 'disabled', description: 'Enable static sensor number support, reads sensor number from sensor.value dbus interface')
 option('redfish-map-path', type: 'string', value: '/usr/share/intel-ipmi-oem/sel_redfish_map.json', description: 'Path to the IPMI->Redfish SEL message map JSON file installed on the BMC.')
+option('block-pldm-sensor', type: 'feature', value: 'disabled', description: 'Block PLDM service sensors from IPMI SDR.',)
