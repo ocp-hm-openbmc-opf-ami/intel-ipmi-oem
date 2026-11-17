@@ -59,7 +59,7 @@ static constexpr uint8_t reserveBit1 = 0x80;
 static constexpr uint8_t reserveBit2 = 0x40;
 static constexpr uint8_t pefControlValue = 0xF0;
 static constexpr uint8_t enableFilter = 0x7F;
-static constexpr uint8_t numAlertPolicyEntry = 0x07;
+static constexpr uint8_t policyActionMask = 0x07;
 static constexpr uint8_t flterConfigRrve1 = 0x1F;
 static constexpr uint8_t flterConfigRrve2 = 0x03;
 
