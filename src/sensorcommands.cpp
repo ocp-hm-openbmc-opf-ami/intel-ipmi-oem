@@ -3883,6 +3883,57 @@ ipmi::RspType<> ipmiPefSetConfParamCmd(uint8_t ParamSelector,
                 ensureSize(eventData3Cmp2);
                 ensureSize(eventData1OffsetMask);
 
+                // The filter type can't be changed by software
+                const uint8_t currentConfig = filterConfig[arrayIndex];
+                if (((entryData.at(1) ^ currentConfig) &
+                     filterConfigTypeMask) != 0)
+                {
+                    lg2::error(
+                        "Filter type change rejected for EventFilterTable entry {SEL}",
+                        "SEL", setSel);
+                    return ipmi::responseInvalidFieldRequest();
+                }
+
+                // On a manufacturer pre-configured filter software may only
+                // enable/disable, so every other field has to match the
+                // current entry. The enable bit (entryData[1]) is not applied
+                // by this parameter, use parameter 7 to change it.
+                if ((currentConfig & filterConfigTypeMask) ==
+                    filterConfigPreconfigured)
+                {
+                    const uint16_t currentOffsetMask =
+                        eventData1OffsetMask[arrayIndex];
+                    const std::array<uint8_t, 19> currentFields = {
+                        evtFilterAction[arrayIndex],
+                        alertPolicyNum[arrayIndex],
+                        eventSeverity[arrayIndex],
+                        genIDByte1[arrayIndex],
+                        genIDByte2[arrayIndex],
+                        sensorType[arrayIndex],
+                        sensorNum[arrayIndex],
+                        eventTrigger[arrayIndex],
+                        static_cast<uint8_t>(currentOffsetMask >> 8),
+                        static_cast<uint8_t>(currentOffsetMask & 0xFF),
+                        eventData1ANDMask[arrayIndex],
+                        eventData1Cmp1[arrayIndex],
+                        eventData1Cmp2[arrayIndex],
+                        eventData2ANDMask[arrayIndex],
+                        eventData2Cmp1[arrayIndex],
+                        eventData2Cmp2[arrayIndex],
+                        eventData3ANDMask[arrayIndex],
+                        eventData3Cmp1[arrayIndex],
+                        eventData3Cmp2[arrayIndex],
+                    };
+                    if (!std::equal(currentFields.begin(), currentFields.end(),
+                                    entryData.begin() + 2))
+                    {
+                        lg2::error(
+                            "EventFilterTable entry {SEL} is manufacturer pre-configured, only enable/disable is allowed",
+                            "SEL", setSel);
+                        return ipmi::responseInvalidFieldRequest();
+                    }
+                }
+
                 // Update the specific index
                 // Note: FilterConfig (entryData[1]) is kept as-is from current
                 // value
@@ -4000,6 +4051,22 @@ ipmi::RspType<> ipmiPefSetConfParamCmd(uint8_t ParamSelector,
                     ipmi::getDbusProperty(*dbus, pefBus, objPath,
                                           eventFilterTableIntf,
                                           "FilterConfig"));
+
+                // The filter type can't be changed, only enable/disable. A
+                // slot that doesn't exist yet is software configurable, so an
+                // entry can't be created with the pre-configured type either.
+                const uint8_t currentConfig =
+                    arrayIndex < filterConfigArray.size()
+                        ? filterConfigArray[arrayIndex]
+                        : 0;
+                if (((entryData.at(1) ^ currentConfig) &
+                     filterConfigTypeMask) != 0)
+                {
+                    lg2::error(
+                        "FilterConfig type change not allowed for entry {SEL}",
+                        "SEL", setSel);
+                    return ipmi::responseInvalidFieldRequest();
+                }
 
                 if (arrayIndex >= filterConfigArray.size())
                 {
