@@ -638,10 +638,6 @@ static constexpr const uint8_t targetInstanceShift = 1;
 static constexpr const uint8_t readCRC32AndSize = 0x01;
 static constexpr const uint8_t readCACertFile = 0x02;
 
-// SMTP Config parameters:
-static constexpr const uint8_t min_recipient = 0x01;
-static constexpr const uint8_t max_recipient = 0x04;
-
 static constexpr const char* healthStatusInterface =
     "xyz.openbmc_project.Common.Status";
 const std::map<uint8_t, std::string> healthmap{
@@ -810,7 +806,6 @@ enum class smtpSetting : uint8_t
     ipAdd = 0x3,
     passWord = 0x4,
     port = 0x5,
-    recMailId = 0x6,
     senderMailId = 0x7,
     tlsEnable = 0x8,
     userName = 0x9,

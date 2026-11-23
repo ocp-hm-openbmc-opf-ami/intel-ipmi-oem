@@ -4194,48 +4194,6 @@ ipmi::RspType<uint8_t, uint8_t> ipmiOEMGetBufferSize()
     return ipmi::responseSuccess(kcsMaxBufferSize, ipmbMaxBufferSize);
 }
 
-bool setrecaddress(ipmi::Context::ptr ctx, std::string smtpIntf,
-                   std::vector<std::string> rec)
-{
-    std::variant<std::vector<std::string>> variantVectorValue = rec;
-
-    try
-    {
-        boost::system::error_code ec;
-        ctx->bus->yield_method_call<void>(
-            ctx->yield, ec, smtpclient, smtpObj, dBusPropertyIntf,
-            dBusPropertySetMethod, smtpIntf, "Recipient", variantVectorValue);
-    }
-    catch (const std::exception& e)
-    {
-        phosphor::logging::log<phosphor::logging::level::ERR>(
-            "Failed to set dbus property to Recipient");
-        return false;
-    }
-    return true;
-}
-
-bool getrecaddress(ipmi::Context::ptr ctx, std::string smtpIntf,
-                   std::vector<std::string>& rec)
-{
-    try
-    {
-        boost::system::error_code ec;
-        auto recpAdd = ctx->bus->yield_method_call<ipmi::DbusVariant>(
-            ctx->yield, ec, smtpclient, smtpObj, dBusPropertyIntf,
-            dBusPropertyGetMethod, smtpIntf, "Recipient");
-        rec = std::get<std::vector<std::string>>(recpAdd);
-    }
-    catch (const sdbusplus::exception_t&)
-    {
-        phosphor::logging::log<phosphor::logging::level::ERR>(
-            "Failed to get Recipient Dbus property");
-        return false;
-    }
-
-    return true;
-}
-
 bool emailIdCheck(std::string email)
 {
     const std::regex pattern("(\\w+)(\\.|_)?(\\w*)@(\\w+)(\\.(\\w+))+");
@@ -4259,7 +4217,6 @@ RspType<> ipmiOEMSetSmtpConfig(ipmi::Context::ptr ctx, uint8_t server,
 {
     bool mailChk = false;
     std::string smtpIntf{};
-    std::vector<std::string> rec;
     if (static_cast<uint8_t>(server) ==
         static_cast<uint8_t>(ServerType::SMTP_PRIMARY))
     {
@@ -4273,10 +4230,6 @@ RspType<> ipmiOEMSetSmtpConfig(ipmi::Context::ptr ctx, uint8_t server,
     else
     {
         return ipmi::responseInvalidFieldRequest();
-    }
-    if (!(getrecaddress(ctx, smtpIntf, rec)))
-    {
-        return ipmi::responseUnspecifiedError();
     }
     switch (smtpSetting(parameter))
     {
@@ -4375,36 +4328,6 @@ RspType<> ipmiOEMSetSmtpConfig(ipmi::Context::ptr ctx, uint8_t server,
                                       "Port", smtpPort))
             {
                 return responseUnspecifiedError();
-            }
-            return responseSuccess();
-        }
-        case smtpSetting::recMailId:
-        {
-            uint8_t index = 0;
-            std::vector<char> reqData;
-            std::vector<std::string> recp;
-            if (req.unpack(index, reqData) != 0)
-            {
-                return responseReqDataLenInvalid();
-            }
-            if (reqData.size() > 64)
-            {
-                return responseReqDataLenInvalid();
-            }
-            if ((index < min_recipient) || (index > max_recipient))
-            {
-                return ipmi::responseInvalidFieldRequest();
-            }
-            std::string reci(reqData.begin(), reqData.end());
-            mailChk = emailIdCheck(reci);
-            if (mailChk == false)
-            {
-                return ipmi::responseInvalidFieldRequest();
-            }
-            replace(rec.begin(), rec.end(), rec[index - 1], reci);
-            if (!setrecaddress(ctx, smtpIntf, rec))
-            {
-                return ipmi::responseUnspecifiedError();
             }
             return responseSuccess();
         }
@@ -4533,13 +4456,10 @@ ipmi::RspType<message::Payload> ipmiOEMGetSmtpConfig(
         return ipmi::responseInvalidFieldRequest();
     }
     std::vector<uint8_t> resData = {};
-    if (parameter != static_cast<uint8_t>(smtpSetting ::recMailId))
+    std::array<uint8_t, 0> bytes;
+    if (req.unpack(bytes) != 0 || !req.fullyUnpacked())
     {
-        std::array<uint8_t, 0> bytes;
-        if (req.unpack(bytes) != 0 || !req.fullyUnpacked())
-        {
-            return responseReqDataLenInvalid();
-        }
+        return responseReqDataLenInvalid();
     }
     switch (smtpSetting(parameter))
     {
@@ -4621,39 +4541,6 @@ ipmi::RspType<message::Payload> ipmiOEMGetSmtpConfig(
             resData.push_back(portMsb);
             resData.push_back(portLsb);
             ret.pack(resData);
-            return responseSuccess(std::move(ret));
-        }
-        case smtpSetting::recMailId:
-        {
-            uint8_t index = 0;
-            std::array<uint8_t, 0> bytes;
-            std::vector<std::string> recipient;
-            if (ipmi::getDbusProperty(ctx, smtpclient, smtpObj, smtpIntf,
-                                      "Recipient", recipient))
-            {
-                return responseUnspecifiedError();
-            }
-
-            if ((req.unpack(index, bytes) != 0) || (!req.fullyUnpacked()))
-            {
-                return responseReqDataLenInvalid();
-            }
-
-            if ((index < min_recipient) || (index > max_recipient))
-            {
-                return ipmi::responseInvalidFieldRequest();
-            }
-            uint8_t size = recipient.size();
-            if (index > size)
-            {
-                return ipmi::responseResponseError();
-            }
-            std::string str = recipient[index - 1];
-            if (str.empty())
-            {
-                return ipmi::responseResponseError();
-            }
-            ret.pack(convertToBytes(str));
             return responseSuccess(std::move(ret));
         }
         case smtpSetting::senderMailId:
