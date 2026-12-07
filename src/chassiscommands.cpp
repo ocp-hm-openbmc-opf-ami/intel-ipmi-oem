@@ -380,10 +380,8 @@ static bool setButtonEnabled(const std::string& buttonPath, const bool disabled)
 
 static bool getRestartCause(ipmi::Context::ptr& ctx, std::string& restartCause)
 {
-    constexpr const char* restartCausePath =
-        "/xyz/openbmc_project/control/host0/restart_cause";
-    constexpr const char* restartCauseIntf =
-        "xyz.openbmc_project.Control.Host.RestartCause";
+    constexpr const char* restartCausePath = "/xyz/openbmc_project/state/host0";
+    constexpr const char* restartCauseIntf = "xyz.openbmc_project.State.Host";
 
     std::string service;
     boost::system::error_code ec =
