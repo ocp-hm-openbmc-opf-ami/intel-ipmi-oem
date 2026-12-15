@@ -19,14 +19,17 @@
 #include "xyz/openbmc_project/Common/error.hpp"
 #include "xyz/openbmc_project/Led/Physical/server.hpp"
 
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <grp.h>
 #include <linux/i2c-dev.h>
 #include <linux/i2c.h>
 #include <netinet/ether.h>
+#include <netinet/in.h>
 #include <openssl/crypto.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
+#include <poll.h>
 #include <security/pam_appl.h>
 #include <sys/ioctl.h>
 #include <sys/types.h>
@@ -72,14 +75,21 @@
 #else
 #include <phosphor-ipmi-host/selutility.hpp>
 #endif
+#include <arpa/inet.h>
+#include <netinet/in.h>
+
 #include <sdrutils.hpp>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <map>
 #include <random>
 #include <regex>
 #include <set>
@@ -4184,48 +4194,6 @@ ipmi::RspType<uint8_t, uint8_t> ipmiOEMGetBufferSize()
     return ipmi::responseSuccess(kcsMaxBufferSize, ipmbMaxBufferSize);
 }
 
-bool setrecaddress(ipmi::Context::ptr ctx, std::string smtpIntf,
-                   std::vector<std::string> rec)
-{
-    std::variant<std::vector<std::string>> variantVectorValue = rec;
-
-    try
-    {
-        boost::system::error_code ec;
-        ctx->bus->yield_method_call<void>(
-            ctx->yield, ec, smtpclient, smtpObj, dBusPropertyIntf,
-            dBusPropertySetMethod, smtpIntf, "Recipient", variantVectorValue);
-    }
-    catch (const std::exception& e)
-    {
-        phosphor::logging::log<phosphor::logging::level::ERR>(
-            "Failed to set dbus property to Recipient");
-        return false;
-    }
-    return true;
-}
-
-bool getrecaddress(ipmi::Context::ptr ctx, std::string smtpIntf,
-                   std::vector<std::string>& rec)
-{
-    try
-    {
-        boost::system::error_code ec;
-        auto recpAdd = ctx->bus->yield_method_call<ipmi::DbusVariant>(
-            ctx->yield, ec, smtpclient, smtpObj, dBusPropertyIntf,
-            dBusPropertyGetMethod, smtpIntf, "Recipient");
-        rec = std::get<std::vector<std::string>>(recpAdd);
-    }
-    catch (const sdbusplus::exception_t&)
-    {
-        phosphor::logging::log<phosphor::logging::level::ERR>(
-            "Failed to get Recipient Dbus property");
-        return false;
-    }
-
-    return true;
-}
-
 bool emailIdCheck(std::string email)
 {
     const std::regex pattern("(\\w+)(\\.|_)?(\\w*)@(\\w+)(\\.(\\w+))+");
@@ -4249,7 +4217,6 @@ RspType<> ipmiOEMSetSmtpConfig(ipmi::Context::ptr ctx, uint8_t server,
 {
     bool mailChk = false;
     std::string smtpIntf{};
-    std::vector<std::string> rec;
     if (static_cast<uint8_t>(server) ==
         static_cast<uint8_t>(ServerType::SMTP_PRIMARY))
     {
@@ -4263,10 +4230,6 @@ RspType<> ipmiOEMSetSmtpConfig(ipmi::Context::ptr ctx, uint8_t server,
     else
     {
         return ipmi::responseInvalidFieldRequest();
-    }
-    if (!(getrecaddress(ctx, smtpIntf, rec)))
-    {
-        return ipmi::responseUnspecifiedError();
     }
     switch (smtpSetting(parameter))
     {
@@ -4365,36 +4328,6 @@ RspType<> ipmiOEMSetSmtpConfig(ipmi::Context::ptr ctx, uint8_t server,
                                       "Port", smtpPort))
             {
                 return responseUnspecifiedError();
-            }
-            return responseSuccess();
-        }
-        case smtpSetting::recMailId:
-        {
-            uint8_t index = 0;
-            std::vector<char> reqData;
-            std::vector<std::string> recp;
-            if (req.unpack(index, reqData) != 0)
-            {
-                return responseReqDataLenInvalid();
-            }
-            if (reqData.size() > 64)
-            {
-                return responseReqDataLenInvalid();
-            }
-            if ((index < min_recipient) || (index > max_recipient))
-            {
-                return ipmi::responseInvalidFieldRequest();
-            }
-            std::string reci(reqData.begin(), reqData.end());
-            mailChk = emailIdCheck(reci);
-            if (mailChk == false)
-            {
-                return ipmi::responseInvalidFieldRequest();
-            }
-            replace(rec.begin(), rec.end(), rec[index - 1], reci);
-            if (!setrecaddress(ctx, smtpIntf, rec))
-            {
-                return ipmi::responseUnspecifiedError();
             }
             return responseSuccess();
         }
@@ -4523,13 +4456,10 @@ ipmi::RspType<message::Payload> ipmiOEMGetSmtpConfig(
         return ipmi::responseInvalidFieldRequest();
     }
     std::vector<uint8_t> resData = {};
-    if (parameter != static_cast<uint8_t>(smtpSetting ::recMailId))
+    std::array<uint8_t, 0> bytes;
+    if (req.unpack(bytes) != 0 || !req.fullyUnpacked())
     {
-        std::array<uint8_t, 0> bytes;
-        if (req.unpack(bytes) != 0 || !req.fullyUnpacked())
-        {
-            return responseReqDataLenInvalid();
-        }
+        return responseReqDataLenInvalid();
     }
     switch (smtpSetting(parameter))
     {
@@ -4611,39 +4541,6 @@ ipmi::RspType<message::Payload> ipmiOEMGetSmtpConfig(
             resData.push_back(portMsb);
             resData.push_back(portLsb);
             ret.pack(resData);
-            return responseSuccess(std::move(ret));
-        }
-        case smtpSetting::recMailId:
-        {
-            uint8_t index = 0;
-            std::array<uint8_t, 0> bytes;
-            std::vector<std::string> recipient;
-            if (ipmi::getDbusProperty(ctx, smtpclient, smtpObj, smtpIntf,
-                                      "Recipient", recipient))
-            {
-                return responseUnspecifiedError();
-            }
-
-            if ((req.unpack(index, bytes) != 0) || (!req.fullyUnpacked()))
-            {
-                return responseReqDataLenInvalid();
-            }
-
-            if ((index < min_recipient) || (index > max_recipient))
-            {
-                return ipmi::responseInvalidFieldRequest();
-            }
-            uint8_t size = recipient.size();
-            if (index > size)
-            {
-                return ipmi::responseResponseError();
-            }
-            std::string str = recipient[index - 1];
-            if (str.empty())
-            {
-                return ipmi::responseResponseError();
-            }
-            ret.pack(convertToBytes(str));
             return responseSuccess(std::move(ret));
         }
         case smtpSetting::senderMailId:
@@ -6819,9 +6716,9 @@ ipmi::RspType<std::vector<uint8_t>> ipmiGetManagerCertFingerPrint(
 }
 
 // check if Lan over USB interface is ready
-bool isLanOverUsbReady()
+static bool isLanOverUsbReady()
 {
-    std::ifstream udcFile("/sys/kernel/config/usb_gadget/eth/UDC");
+    std::ifstream udcFile(ifaceStatus::udcPath);
     std::string content;
     if (udcFile && std::getline(udcFile, content))
     {
@@ -6830,145 +6727,186 @@ bool isLanOverUsbReady()
     return false;
 }
 
-// check if Lan over USB service started
-bool isLanOverUsbStarted()
-{
-    if (std::system("systemctl is-active --quiet host-interface.service") == 0)
-        return true;
-
-    if (std::system(
-            "systemctl is-active --quiet phosphor-ipmi-net@hostusb0.socket") ==
-        0)
-        return true;
-
-    if (std::system(
-            "systemctl is-active --quiet phosphor-ipmi-net@hostusb0.service") ==
-        0)
-        return true;
-
-    return false;
-}
-
-// check if Redfish service started
-bool isRedfishInterfaceStarted()
+static bool isUnitActive(sdbusplus::bus_t& bus, const std::string& unitName)
 {
     try
     {
-        auto bus = sdbusplus::bus::new_default();
-
-        //  Get unit object path
         auto method = bus.new_method_call(systemDService, systemDObjPath,
                                           systemDMgrIntf, "GetUnit");
-
-        method.append("bmcweb.service");
+        method.append(unitName);
         sdbusplus::message::object_path unitPath;
         bus.call(method).read(unitPath);
 
-        //  Read ActiveState property
         auto propMethod = bus.new_method_call(
             systemDService, unitPath.str.c_str(), systemDInterfaceUnit, "Get");
-
         propMethod.append("org.freedesktop.systemd1.Unit", "ActiveState");
-
         std::variant<std::string> state;
         bus.call(propMethod).read(state);
-
         return (std::get<std::string>(state) == activeState);
     }
     catch (const std::exception& e)
     {
-        // Log error if needed
+        lg2::debug("Unable to read ActiveState of {UNIT}: {ERROR}", "UNIT",
+                   unitName, "ERROR", e.what());
         return false;
     }
 }
 
-bool isPortOpen(int port)
+// check if Lan over USB service started
+static bool isLanOverUsbStarted()
 {
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0)
+    try
+    {
+        auto bus = sdbusplus::bus::new_default();
+        return isUnitActive(bus, "host-interface.service") ||
+               isUnitActive(bus, "phosphor-ipmi-net@hostusb0.socket") ||
+               isUnitActive(bus, "phosphor-ipmi-net@hostusb0.service");
+    }
+    catch (const std::exception& e)
+    {
+        lg2::debug("LAN over USB service state check failed: {ERROR}", "ERROR",
+                   e.what());
+        return false;
+    }
+}
+
+// check if Redfish service started
+static bool isRedfishInterfaceStarted()
+{
+    try
+    {
+        auto bus = sdbusplus::bus::new_default();
+        return isUnitActive(bus, "bmcweb.service");
+    }
+    catch (const std::exception& e)
+    {
+        lg2::debug("Redfish service state check failed: {ERROR}", "ERROR",
+                   e.what());
+        return false;
+    }
+}
+
+// Redfish is ready once bmcweb accepts a connection on one of its ports
+static bool isRedfishInterfaceReady()
+{
+    const std::initializer_list<int> ports = {ifaceStatus::redfishHttpsPort,
+                                              ifaceStatus::redfishHttpPort};
+
+    std::vector<int> socks;
+    socks.reserve(ports.size());
+
+    for (int port : ports)
+    {
+        int sock = socket(AF_INET, SOCK_STREAM, 0);
+        if (sock < 0)
+            continue;
+
+        int flags = fcntl(sock, F_GETFL, 0);
+        if (flags < 0 || fcntl(sock, F_SETFL, flags | O_NONBLOCK) < 0)
+        {
+            close(sock);
+            continue;
+        }
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+        int rc =
+            connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        if (rc == 0)
+        {
+            // Connected immediately
+            for (int s : socks)
+                close(s);
+            close(sock);
+            return true;
+        }
+        if (errno == EINPROGRESS)
+        {
+            socks.push_back(sock);
+        }
+        else
+        {
+            close(sock);
+        }
+    }
+
+    if (socks.empty())
         return false;
 
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    std::vector<pollfd> pfds;
+    pfds.reserve(socks.size());
+    for (int s : socks)
+        pfds.push_back({s, POLLOUT, 0});
 
-    bool open = (connect(sock, (sockaddr*)&addr, sizeof(addr)) == 0);
-    close(sock);
+    bool open = false;
+    if (poll(pfds.data(), pfds.size(), ifaceStatus::portProbeTimeoutMs) > 0)
+    {
+        for (auto& pfd : pfds)
+        {
+            if ((pfd.revents & POLLOUT) && !(pfd.revents & (POLLERR | POLLHUP)))
+            {
+                int err = 0;
+                socklen_t len = sizeof(err);
+                if (getsockopt(pfd.fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 &&
+                    err == 0)
+                {
+                    open = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    for (int s : socks)
+        close(s);
     return open;
 }
 
-// check if Redfish interface is ready
-bool isRedfishInterfaceReady()
+// Build a status byte for a supported interface from its service state
+static uint8_t buildIfcStatusByte(bool serviceStarted, bool serviceReady)
 {
-    if (isPortOpen(443) || isPortOpen(80))
+    uint8_t stateBits = ifaceStatus::ifcNotStarted;
+    if (serviceStarted && serviceReady)
     {
-        // bmcweb (Redfish) ready
-        return true;
+        stateBits = ifaceStatus::ifcStateReady;
     }
-    return false;
+    else if (serviceStarted)
+    {
+        stateBits = ifaceStatus::ifcStateStarted;
+    }
+    return static_cast<uint8_t>(stateBits | ifaceStatus::featureEnabledBit);
 }
 
-ipmi::RspType<uint8_t,           // IPMI-over-USB status byte
-              uint8_t,           // LAN-over-USB status byte
-              uint8_t>           // Redfish status byte // IANA ID
-    ipmiOemGetBmcInterfaceStatus(/*ipmi::Context::ptr ctx,*/
-                                 uint8_t parameterSelector,
+ipmi::RspType<uint8_t, // IPMI-over-USB status byte
+              uint8_t, // LAN-over-USB status byte
+              uint8_t> // Redfish status byte
+    ipmiOemGetBmcInterfaceStatus(uint8_t parameterSelector,
                                  uint8_t blockSelector, uint8_t interfaceList)
 {
     if (parameterSelector != 0x01 || blockSelector != 0x00)
     {
         return ipmi::responseInvalidFieldRequest();
     }
+    // IPMI over USB — not supported in OneTree
     uint8_t ipmiUsbByte = 0x00;
     uint8_t lanUsbByte = 0x00;
     uint8_t redfishByte = 0x00;
 
-    // IPMI over USB
-    if (interfaceList & ifaceStatus::ipmiOverUsbIfc)
-    {
-        bool featureEnabled =
-            false; // since ipmi over usb not supported in onetree
-        uint8_t stateBits = ifaceStatus::ifcNotStarted;
-        bool serviceStarted = false;
-        bool serviceReady = false;
-
-        if (serviceStarted && !serviceReady)
-            stateBits = ifaceStatus::ifcStateStarted;
-        else if (serviceReady)
-            stateBits = ifaceStatus::ifcStateReady;
-        if (featureEnabled)
-            ipmiUsbByte = stateBits | 0x01;
-    }
-
     // LAN over USB
     if (interfaceList & ifaceStatus::lanOverUsbIfc)
     {
-        bool featureEnabled =
-            true; // since LAN over USB is supported in OneTree
-        uint8_t stateBits = ifaceStatus::ifcNotStarted;
-        bool serviceStarted = isLanOverUsbStarted();
-        bool serviceReady = isLanOverUsbReady();
-        if (serviceStarted && !serviceReady)
-            stateBits = ifaceStatus::ifcStateStarted;
-        else if (serviceStarted && serviceReady)
-            stateBits = ifaceStatus::ifcStateReady;
-        if (featureEnabled)
-            lanUsbByte = stateBits | 0x01;
+        lanUsbByte =
+            buildIfcStatusByte(isLanOverUsbStarted(), isLanOverUsbReady());
     }
 
     // Redfish
     if (interfaceList & ifaceStatus::redfishIfc)
     {
-        uint8_t stateBits = ifaceStatus::ifcNotStarted;
-        bool serviceStarted = isRedfishInterfaceStarted();
-        bool serviceReady = isRedfishInterfaceReady();
-
-        if (serviceStarted && !serviceReady)
-            stateBits = ifaceStatus::ifcStateStarted;
-        else if (serviceReady)
-            stateBits = ifaceStatus::ifcStateReady;
-        redfishByte = stateBits | 0x01; // Add feature bit
+        redfishByte = buildIfcStatusByte(isRedfishInterfaceStarted(),
+                                         isRedfishInterfaceReady());
     }
 
     return ipmi::responseSuccess(ipmiUsbByte, lanUsbByte, redfishByte);
@@ -7800,6 +7738,445 @@ ipmi::RspType<> ipmiOEMSetTimezone([[maybe_unused]] ipmi::Context::ptr ctx,
     return ipmi::responseSuccess();
 }
 
+namespace
+{
+
+using namespace ami::general::ntp;
+using ami::general::maxNtpServerLen;
+using ami::general::maxNtpServers;
+using ami::general::NtpGetOp;
+using ami::general::NtpModeByte;
+using ami::general::NtpServerKind;
+using ami::general::NtpSetOp;
+
+// serialises concurrent secure-NTP restart attempts across IPMI sessions.
+std::atomic<bool> ntpRestartInProgress{false};
+
+bool isValidNtpServer(const std::string& s)
+{
+    if (s.empty() || s.size() > maxNtpServerLen)
+    {
+        return false;
+    }
+    struct in_addr v4;
+    struct in6_addr v6;
+    if (inet_pton(AF_INET, s.c_str(), &v4) == 1)
+    {
+        return true;
+    }
+    if (inet_pton(AF_INET6, s.c_str(), &v6) == 1)
+    {
+        return true;
+    }
+    static const std::regex hostRe(
+        R"(^(?=.{1,253}$)(([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)\.)*)"
+        R"([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$)");
+    return std::regex_match(s, hostRe);
+}
+
+const char* modeByteToString(uint8_t mode)
+{
+    switch (static_cast<NtpModeByte>(mode))
+    {
+        case NtpModeByte::manual:
+            return modeManual;
+        case NtpModeByte::ntp:
+            return modeNtp;
+        case NtpModeByte::ntpsec:
+            return modeNtpSec;
+        default:
+            return nullptr;
+    }
+}
+
+int modeStringToByte(const std::string& mode)
+{
+    if (mode == modeManual)
+    {
+        return static_cast<int>(NtpModeByte::manual);
+    }
+    if (mode == modeNtp)
+    {
+        return static_cast<int>(NtpModeByte::ntp);
+    }
+    if (mode == modeNtpSec)
+    {
+        return static_cast<int>(NtpModeByte::ntpsec);
+    }
+    return -1;
+}
+
+enum class SlotUpdate
+{
+    changed,
+    unchanged,
+    rejected,
+};
+
+void trimTrailingEmpty(std::vector<std::string>& servers)
+{
+    while (!servers.empty() && servers.back().empty())
+    {
+        servers.pop_back();
+    }
+}
+
+// Keep the list gap-free; ntpsec turns an empty entry into "ca".
+SlotUpdate updateServerSlot(std::vector<std::string>& servers, uint8_t index,
+                            const std::string& value)
+{
+    trimTrailingEmpty(servers);
+    const size_t pos = index - 1;
+    if (value.empty())
+    {
+        if (pos >= servers.size())
+        {
+            return SlotUpdate::unchanged;
+        }
+        if (pos + 1 != servers.size())
+        {
+            return SlotUpdate::rejected;
+        }
+        servers.pop_back();
+        trimTrailingEmpty(servers);
+        return SlotUpdate::changed;
+    }
+    if (pos > servers.size())
+    {
+        return SlotUpdate::rejected;
+    }
+    const auto it = std::find(servers.begin(), servers.end(), value);
+    if (it != servers.end() &&
+        static_cast<size_t>(std::distance(servers.begin(), it)) != pos)
+    {
+        return SlotUpdate::rejected;
+    }
+    if (pos == servers.size())
+    {
+        servers.push_back(value);
+        return SlotUpdate::changed;
+    }
+    if (servers[pos] == value)
+    {
+        return SlotUpdate::unchanged;
+    }
+    servers[pos] = value;
+    return SlotUpdate::changed;
+}
+
+boost::system::error_code getEthernetInterfaces(
+    ipmi::Context::ptr ctx,
+    std::vector<std::pair<std::string, std::string>>& ifaces)
+{
+    ipmi::ObjectTree tree;
+    auto ec = ipmi::getSubTree(ctx, {ethernetIntf}, networkRoot, 0, tree);
+    if (ec)
+    {
+        return ec;
+    }
+    for (const auto& [path, serviceMap] : tree)
+    {
+        for (const auto& [service, intfs] : serviceMap)
+        {
+            // hostusb0 and similar objects lack StaticNTPServers.
+            std::vector<std::string> servers;
+            if (ipmi::getDbusProperty(ctx, service, path, ethernetIntf,
+                                      staticNtpProp, servers))
+            {
+                continue;
+            }
+            ifaces.emplace_back(path, service);
+        }
+    }
+    return {};
+}
+
+boost::system::error_code restartUnit(ipmi::Context::ptr ctx,
+                                      const std::string& unit)
+{
+    boost::system::error_code ec;
+    ctx->bus->yield_method_call<sdbusplus::message::object_path>(
+        ctx->yield, ec, systemDService, systemDObjPath, systemDMgrIntf,
+        "RestartUnit", unit, std::string("replace"));
+    return ec;
+}
+
+} // namespace
+
+/** @brief Set NTP Configuration (NetFn 0x32, Cmd 0xA8).
+ *  Operation byte then operation-specific data:
+ *    0x01 Set Mode   : [mode] 0=Manual 1=NTP 2=Secure NTP (writes
+ *                             TimeSyncMethod; mode is mutually exclusive)
+ *    0x02 Set Server : [kind][index][ascii] kind 1=NTP 2=Secure NTP,
+ *                             index 1..3 filled in order, ascii up to 253
+ *                             bytes; empty ascii clears the last server
+ *    0x03 Restart    : no data; mode-aware apply/restart
+ */
+ipmi::RspType<> ipmiOEMSetNTPConfig(ipmi::Context::ptr ctx, uint8_t operation,
+                                    message::Payload& req)
+{
+    if (ntpRestartInProgress.load())
+    {
+        return ipmi::response(ipmi::ccCommandNotAvailable);
+    }
+
+    switch (static_cast<NtpSetOp>(operation))
+    {
+        case NtpSetOp::mode:
+        {
+            uint8_t mode = 0;
+            if (req.unpack(mode) != 0 || !req.fullyUnpacked())
+            {
+                return ipmi::responseReqDataLenInvalid();
+            }
+            const char* modeStr = modeByteToString(mode);
+            if (modeStr == nullptr)
+            {
+                return ipmi::responseInvalidFieldRequest();
+            }
+            if (ipmi::setDbusProperty(ctx, settingsService, timeSyncObjPath,
+                                      timeSyncIntf, timeSyncProp,
+                                      std::string(modeStr)))
+            {
+                return ipmi::responseResponseError();
+            }
+            lg2::info("Set time-sync mode={MODE} by ch={CH} user={UID}", "MODE",
+                      mode, "CH", ctx->channel, "UID", ctx->userId);
+            return ipmi::responseSuccess();
+        }
+
+        case NtpSetOp::server:
+        {
+            uint8_t kind = 0;
+            uint8_t index = 0;
+            std::vector<uint8_t> data;
+            if (req.unpack(kind, index, data) != 0 || !req.fullyUnpacked())
+            {
+                return ipmi::responseReqDataLenInvalid();
+            }
+            while (!data.empty() && data.back() == 0)
+            {
+                data.pop_back();
+            }
+            if (data.size() > maxNtpServerLen)
+            {
+                return ipmi::responseReqDataLenInvalid();
+            }
+            if (index < 1 || index > maxNtpServers)
+            {
+                return ipmi::responseInvalidFieldRequest();
+            }
+            std::string server(data.begin(), data.end());
+            if (!server.empty() && !isValidNtpServer(server))
+            {
+                return ipmi::responseInvalidFieldRequest();
+            }
+
+            if (static_cast<NtpServerKind>(kind) == NtpServerKind::secureNtp)
+            {
+                std::vector<std::string> servers;
+                if (ipmi::getDbusProperty(ctx, ntpSecService, ntpSecObjPath,
+                                          ntpSecIntf, ntpSecProp, servers))
+                {
+                    return ipmi::responseResponseError();
+                }
+                auto update = updateServerSlot(servers, index, server);
+                if (update == SlotUpdate::rejected)
+                {
+                    return ipmi::responseInvalidFieldRequest();
+                }
+                if (update == SlotUpdate::unchanged)
+                {
+                    return ipmi::responseSuccess();
+                }
+                if (ipmi::setDbusProperty(ctx, ntpSecService, ntpSecObjPath,
+                                          ntpSecIntf, ntpSecProp, servers))
+                {
+                    return ipmi::responseResponseError();
+                }
+            }
+            else if (static_cast<NtpServerKind>(kind) == NtpServerKind::ntp)
+            {
+                std::vector<std::pair<std::string, std::string>> ifaces;
+                if (getEthernetInterfaces(ctx, ifaces) || ifaces.empty())
+                {
+                    return ipmi::responseResponseError();
+                }
+                std::vector<std::string> servers;
+                if (ipmi::getDbusProperty(ctx, ifaces[0].second,
+                                          ifaces[0].first, ethernetIntf,
+                                          staticNtpProp, servers))
+                {
+                    return ipmi::responseResponseError();
+                }
+                auto update = updateServerSlot(servers, index, server);
+                if (update == SlotUpdate::rejected)
+                {
+                    return ipmi::responseInvalidFieldRequest();
+                }
+                if (update == SlotUpdate::unchanged)
+                {
+                    return ipmi::responseSuccess();
+                }
+                for (const auto& [path, service] : ifaces)
+                {
+                    if (ipmi::setDbusProperty(ctx, service, path, ethernetIntf,
+                                              staticNtpProp, servers))
+                    {
+                        return ipmi::responseResponseError();
+                    }
+                }
+            }
+            else
+            {
+                return ipmi::responseInvalidFieldRequest();
+            }
+            lg2::info("Set NTP server kind={KIND} index={IDX} by ch={CH} "
+                      "user={UID}",
+                      "KIND", kind, "IDX", index, "CH", ctx->channel, "UID",
+                      ctx->userId);
+            return ipmi::responseSuccess();
+        }
+
+        case NtpSetOp::restart:
+        {
+            if (!req.fullyUnpacked())
+            {
+                return ipmi::responseReqDataLenInvalid();
+            }
+            std::string mode;
+            if (ipmi::getDbusProperty(ctx, settingsService, timeSyncObjPath,
+                                      timeSyncIntf, timeSyncProp, mode))
+            {
+                return ipmi::responseResponseError();
+            }
+            if (mode == modeNtpSec)
+            {
+                bool expected = false;
+                if (!ntpRestartInProgress.compare_exchange_strong(expected,
+                                                                  true))
+                {
+                    return ipmi::response(ipmi::ccCommandNotAvailable);
+                }
+                struct BusyGuard
+                {
+                    ~BusyGuard()
+                    {
+                        ntpRestartInProgress.store(false);
+                    }
+                } busyGuard;
+                if (auto ec = restartUnit(ctx, ntpdUnitName); ec)
+                {
+                    lg2::error("RestartUnit {UNIT} failed: {ERR}", "UNIT",
+                               ntpdUnitName, "ERR", ec.message());
+                    return ipmi::responseResponseError();
+                }
+            }
+            else if (mode == modeNtp)
+            {
+                // Best effort; StaticNTPServers setter already reloads config.
+                if (auto ec = restartUnit(ctx, timesyncdUnitName); ec)
+                {
+                    lg2::warning("RestartUnit {UNIT} failed: {ERR}", "UNIT",
+                                 timesyncdUnitName, "ERR", ec.message());
+                }
+            }
+            lg2::info("NTP restart requested mode={MODE} by ch={CH} user={UID}",
+                      "MODE", mode, "CH", ctx->channel, "UID", ctx->userId);
+            return ipmi::responseSuccess();
+        }
+
+        default:
+            return ipmi::responseInvalidFieldRequest();
+    }
+}
+
+/** @brief Get NTP Configuration (NetFn 0x32, Cmd 0xA7).
+ *  Operation byte then operation-specific data:
+ *    0x01 Get Mode   : no data; returns 1 byte 0=Manual 1=NTP 2=Secure NTP
+ *    0x02 Get Server : [kind][index]; returns the ASCII server string
+ */
+ipmi::RspType<std::vector<uint8_t>> ipmiOEMGetNTPConfig(
+    ipmi::Context::ptr ctx, uint8_t operation, message::Payload& req)
+{
+    if (ntpRestartInProgress.load())
+    {
+        return ipmi::response(ipmi::ccCommandNotAvailable);
+    }
+
+    switch (static_cast<NtpGetOp>(operation))
+    {
+        case NtpGetOp::mode:
+        {
+            if (!req.fullyUnpacked())
+            {
+                return ipmi::responseReqDataLenInvalid();
+            }
+            std::string mode;
+            if (ipmi::getDbusProperty(ctx, settingsService, timeSyncObjPath,
+                                      timeSyncIntf, timeSyncProp, mode))
+            {
+                return ipmi::responseResponseError();
+            }
+            int modeByte = modeStringToByte(mode);
+            if (modeByte < 0)
+            {
+                return ipmi::responseUnspecifiedError();
+            }
+            return ipmi::responseSuccess(
+                std::vector<uint8_t>{static_cast<uint8_t>(modeByte)});
+        }
+
+        case NtpGetOp::server:
+        {
+            uint8_t kind = 0;
+            uint8_t index = 0;
+            if (req.unpack(kind, index) != 0 || !req.fullyUnpacked())
+            {
+                return ipmi::responseReqDataLenInvalid();
+            }
+            if (index < 1 || index > maxNtpServers)
+            {
+                return ipmi::responseInvalidFieldRequest();
+            }
+            std::vector<std::string> servers;
+            if (static_cast<NtpServerKind>(kind) == NtpServerKind::secureNtp)
+            {
+                if (ipmi::getDbusProperty(ctx, ntpSecService, ntpSecObjPath,
+                                          ntpSecIntf, ntpSecProp, servers))
+                {
+                    return ipmi::responseResponseError();
+                }
+            }
+            else if (static_cast<NtpServerKind>(kind) == NtpServerKind::ntp)
+            {
+                std::vector<std::pair<std::string, std::string>> ifaces;
+                if (getEthernetInterfaces(ctx, ifaces) || ifaces.empty())
+                {
+                    return ipmi::responseResponseError();
+                }
+                if (ipmi::getDbusProperty(ctx, ifaces[0].second,
+                                          ifaces[0].first, ethernetIntf,
+                                          staticNtpProp, servers))
+                {
+                    return ipmi::responseResponseError();
+                }
+            }
+            else
+            {
+                return ipmi::responseInvalidFieldRequest();
+            }
+            std::string server =
+                (index <= servers.size()) ? servers[index - 1] : std::string{};
+            return ipmi::responseSuccess(
+                std::vector<uint8_t>(server.begin(), server.end()));
+        }
+
+        default:
+            return ipmi::responseInvalidFieldRequest();
+    }
+}
+
 ipmi::RspType<uint8_t> ipmiOEMSetExtlogConfigs(
     bool EnableLog, uint7_t reserved, uint8_t LogLevel, uint8_t ReqResLogLevel)
 {
@@ -8424,6 +8801,271 @@ ipmi::RspType<> ipmiOEMSetFWUpdateApplyTime(ipmi::Context::ptr ctx,
     return ipmi::responseSuccess();
 }
 
+static constexpr std::array<const char*, 3> recoveryModeNames = {
+    "auto", "mmc", "tftp"};
+
+static bool setFwEnvValue(ipmi::Context::ptr ctx, const std::string& name,
+                          const std::string& value)
+{
+    try
+    {
+        auto method = ctx->bus->new_method_call(
+            ami::general::recovery::ubootEnvService,
+            ami::general::recovery::ubootEnvObjPath,
+            ami::general::recovery::ubootEnvIntf, "Write");
+        method.append(name, value);
+        ctx->bus->call(method);
+    }
+    catch (const std::exception& e)
+    {
+        lg2::error("Failed to write U-Boot env {NAME}: {ERROR}", "NAME", name,
+                   "ERROR", e.what());
+        return false;
+    }
+    return true;
+}
+
+static bool getFwEnvValue(ipmi::Context::ptr ctx, const std::string& name,
+                          std::string& value)
+{
+    try
+    {
+        auto method = ctx->bus->new_method_call(
+            ami::general::recovery::ubootEnvService,
+            ami::general::recovery::ubootEnvObjPath,
+            ami::general::recovery::ubootEnvIntf, "Read");
+        method.append(name);
+        auto reply = ctx->bus->call(method);
+        reply.read(value);
+    }
+    catch (const std::exception& e)
+    {
+        lg2::error("Failed to read U-Boot env {NAME}: {ERROR}", "NAME", name,
+                   "ERROR", e.what());
+        return false;
+    }
+    return true;
+}
+
+static bool isValidImageName(const std::vector<uint8_t>& data)
+{
+    if (data.empty() ||
+        data.size() > ami::general::recovery::maxImageNameLength)
+    {
+        return false;
+    }
+    std::string name(data.begin(), data.end());
+    // no hidden names and no "." path segments reaching the U-Boot loader
+    if (name.front() == '.' || name.find("..") != std::string::npos)
+    {
+        return false;
+    }
+    return std::all_of(name.begin(), name.end(), [](unsigned char c) {
+        return std::isalnum(c) || c == '.' || c == '-' || c == '_';
+    });
+}
+
+ipmi::RspType<> ipmiOEMSetRecoveryInfo(
+    ipmi::Context::ptr ctx, uint8_t parameterSelector, uint8_t blockSelector,
+    std::vector<uint8_t> parameterData)
+{
+    if (blockSelector != 0)
+    {
+        return ipmi::responseInvalidFieldRequest();
+    }
+
+    switch (parameterSelector)
+    {
+        case ami::general::recovery::paramTftpServerIp:
+        {
+            if (parameterData.size() != 4)
+            {
+                return ipmi::responseReqDataLenInvalid();
+            }
+            in_addr addr = {};
+            std::memcpy(&addr.s_addr, parameterData.data(),
+                        sizeof(addr.s_addr));
+            std::array<char, INET_ADDRSTRLEN> ipStr{};
+            if (!inet_ntop(AF_INET, &addr, ipStr.data(), ipStr.size()))
+            {
+                return ipmi::responseInvalidFieldRequest();
+            }
+            if (!setFwEnvValue(ctx, ami::general::recovery::envTftpServerIp,
+                               ipStr.data()))
+            {
+                lg2::error("Failed to set recovery TFTP server IP");
+                return ipmi::responseUnspecifiedError();
+            }
+            return ipmi::responseSuccess();
+        }
+        case ami::general::recovery::paramImageName:
+        {
+            if (!isValidImageName(parameterData))
+            {
+                return ipmi::responseInvalidFieldRequest();
+            }
+            std::string imageName(parameterData.begin(), parameterData.end());
+            if (!setFwEnvValue(ctx, ami::general::recovery::envImageName,
+                               imageName))
+            {
+                lg2::error("Failed to set recovery image name");
+                return ipmi::responseUnspecifiedError();
+            }
+            return ipmi::responseSuccess();
+        }
+        case ami::general::recovery::paramRecoveryMode:
+        {
+            if (parameterData.size() != 1 ||
+                parameterData[0] >= recoveryModeNames.size())
+            {
+                return ipmi::responseInvalidFieldRequest();
+            }
+            if (!setFwEnvValue(ctx, ami::general::recovery::envRecoveryMode,
+                               recoveryModeNames[parameterData[0]]))
+            {
+                lg2::error("Failed to set recovery mode");
+                return ipmi::responseUnspecifiedError();
+            }
+            return ipmi::responseSuccess();
+        }
+        case ami::general::recovery::paramSdPartition:
+        {
+            if (parameterData.size() != 2)
+            {
+                return ipmi::responseReqDataLenInvalid();
+            }
+            if (parameterData[1] > ami::general::recovery::maxMmcPartition)
+            {
+                return ipmi::responseInvalidFieldRequest();
+            }
+            bool devOk =
+                setFwEnvValue(ctx, ami::general::recovery::envMmcDevice,
+                              std::to_string(parameterData[0]));
+            bool partOk =
+                setFwEnvValue(ctx, ami::general::recovery::envMmcPartition,
+                              std::to_string(parameterData[1]));
+            if (!devOk || !partOk)
+            {
+                // one write can succeed while the other fails, leaving a
+                // stale dev/partition pair; call out which side failed
+                lg2::error(
+                    "Failed to set recovery eMMC/SD device or partition: "
+                    "devOk={DEVOK} partOk={PARTOK}",
+                    "DEVOK", devOk, "PARTOK", partOk);
+                return ipmi::responseUnspecifiedError();
+            }
+            return ipmi::responseSuccess();
+        }
+        default:
+            return ipmi::responseInvalidFieldRequest();
+    }
+}
+
+ipmi::RspType<std::vector<uint8_t>> ipmiOEMGetRecoveryInfo(
+    ipmi::Context::ptr ctx, uint8_t parameterSelector, uint8_t blockSelector)
+{
+    if (blockSelector != 0)
+    {
+        return ipmi::responseInvalidFieldRequest();
+    }
+
+    std::string value;
+    std::vector<uint8_t> data;
+
+    switch (parameterSelector)
+    {
+        case ami::general::recovery::paramTftpServerIp:
+        {
+            if (!getFwEnvValue(ctx, ami::general::recovery::envTftpServerIp,
+                               value))
+            {
+                return ipmi::responseUnspecifiedError();
+            }
+            struct in_addr addr = {};
+            if (inet_pton(AF_INET, value.c_str(), &addr) != 1)
+            {
+                lg2::error("Invalid recovery TFTP server IP in env: {VALUE}",
+                           "VALUE", value);
+                return ipmi::responseUnspecifiedError();
+            }
+            const uint8_t* raw = reinterpret_cast<const uint8_t*>(&addr.s_addr);
+            data.assign(raw, raw + sizeof(addr.s_addr));
+            break;
+        }
+        case ami::general::recovery::paramImageName:
+        {
+            if (!getFwEnvValue(ctx, ami::general::recovery::envImageName,
+                               value))
+            {
+                return ipmi::responseUnspecifiedError();
+            }
+            data.assign(value.begin(), value.end());
+            if (!isValidImageName(data))
+            {
+                lg2::error("Invalid recovery image name in env: {VALUE}",
+                           "VALUE", value);
+                return ipmi::responseUnspecifiedError();
+            }
+            break;
+        }
+        case ami::general::recovery::paramRecoveryMode:
+        {
+            if (!getFwEnvValue(ctx, ami::general::recovery::envRecoveryMode,
+                               value))
+            {
+                return ipmi::responseUnspecifiedError();
+            }
+            auto it = std::find(recoveryModeNames.begin(),
+                                recoveryModeNames.end(), value);
+            if (it == recoveryModeNames.end())
+            {
+                lg2::error("Invalid recovery mode in env: {VALUE}", "VALUE",
+                           value);
+                return ipmi::responseUnspecifiedError();
+            }
+            data.push_back(static_cast<uint8_t>(
+                std::distance(recoveryModeNames.begin(), it)));
+            break;
+        }
+        case ami::general::recovery::paramSdPartition:
+        {
+            std::string devStr;
+            std::string partStr;
+            if (!getFwEnvValue(ctx, ami::general::recovery::envMmcDevice,
+                               devStr) ||
+                !getFwEnvValue(ctx, ami::general::recovery::envMmcPartition,
+                               partStr))
+            {
+                return ipmi::responseUnspecifiedError();
+            }
+            try
+            {
+                unsigned long dev = std::stoul(devStr);
+                unsigned long part = std::stoul(partStr);
+                if (dev > std::numeric_limits<uint8_t>::max() ||
+                    part > std::numeric_limits<uint8_t>::max())
+                {
+                    throw std::out_of_range("recovery mmc dev/part");
+                }
+                data.push_back(static_cast<uint8_t>(dev));
+                data.push_back(static_cast<uint8_t>(part));
+            }
+            catch (const std::exception& e)
+            {
+                lg2::error("Invalid recovery eMMC/SD device or partition in "
+                           "env: {ERROR}",
+                           "ERROR", e.what());
+                return ipmi::responseUnspecifiedError();
+            }
+            break;
+        }
+        default:
+            return ipmi::responseInvalidFieldRequest();
+    }
+
+    return ipmi::responseSuccess(data);
+}
+
 void AddExtendedlogEntry(uint8_t sensorNumber, uint8_t sensorType,
                          const std::vector<uint8_t>& extendedData,
                          std::vector<uint8_t>& selDataRecord,
@@ -8789,6 +9431,879 @@ ipmi::RspType<uint16_t, uint8_t, std::vector<uint8_t>>
                              extData.begin() + offset + readLen));
 }
 
+ipmi::RspType<> ipmiOEMRestoreToDefaults()
+{
+    // Concurrency protection: reject duplicate simultaneous requests
+    static std::atomic<bool> resetInProgress{false};
+    bool expected = false;
+    if (!resetInProgress.compare_exchange_strong(expected, true))
+    {
+        log<level::ERR>("OEM FactoryReset: Reset already in progress");
+        return ipmi::responseBusy();
+    }
+
+    try
+    {
+        auto bus = sdbusplus::bus::new_default();
+        auto resetMsg = bus.new_method_call(
+            "xyz.openbmc_project.Software.BMC.Updater",
+            "/xyz/openbmc_project/software",
+            "xyz.openbmc_project.Common.FactoryReset", "Reset");
+        bus.call(resetMsg);
+
+        log<level::INFO>(
+            "OEM FactoryReset: Reset D-Bus call completed successfully");
+    }
+    catch (const std::exception& e)
+    {
+        log<level::ERR>("OEM FactoryReset: Factory reset D-Bus call failed",
+                        entry("ERR=%s", e.what()));
+        resetInProgress = false;
+        return ipmi::responseResponseError();
+    }
+
+    try
+    {
+        auto bus = sdbusplus::bus::new_default();
+        auto rebootMsg = bus.new_method_call(
+            "xyz.openbmc_project.State.BMC", "/xyz/openbmc_project/state/bmc0",
+            "org.freedesktop.DBus.Properties", "Set");
+        rebootMsg.append(
+            "xyz.openbmc_project.State.BMC", "RequestedBMCTransition",
+            std::variant<std::string>(
+                "xyz.openbmc_project.State.BMC.Transition.Reboot"));
+        bus.call(rebootMsg);
+
+        log<level::INFO>("OEM FactoryReset: BMC reboot requested successfully");
+    }
+    catch (const std::exception& e)
+    {
+        log<level::ERR>("OEM FactoryReset: BMC reboot D-Bus call failed",
+                        entry("ERR=%s", e.what()));
+        resetInProgress = false;
+        return ipmi::responseCommandNotAvailable();
+    }
+
+    return ipmi::responseSuccess();
+}
+
+constexpr uint8_t pldmRequestBit = 0x80;
+constexpr uint8_t pldmInstanceRespMask = 0x3f;
+constexpr uint8_t pldmTypeMask = 0x3f;
+constexpr uint8_t pldmHdrVersionMask = 0xc0;
+constexpr uint8_t pldmTypeBiosControlConfig = 0x03;
+
+constexpr uint8_t cmdGetBiosTable = 0x01;
+constexpr uint8_t cmdSetBiosTable = 0x02;
+constexpr uint8_t cmdGetBiosTableTags = 0x04;
+constexpr uint8_t cmdSetBiosTableTags = 0x05;
+
+constexpr uint8_t transferOperationGetNextPart = 0x00;
+constexpr uint8_t transferOperationGetFirstPart = 0x01;
+
+constexpr uint8_t transferFlagStart = 0x01;
+constexpr uint8_t transferFlagMiddle = 0x02;
+constexpr uint8_t transferFlagEnd = 0x04;
+constexpr uint8_t transferFlagStartAndEnd = 0x05;
+
+constexpr uint8_t tableTypeCount = 5;
+
+constexpr uint8_t pldmSuccess = 0x00;
+constexpr uint8_t pldmErrorGeneric = 0x01;
+constexpr uint8_t pldmErrorInvalidData = 0x02;
+constexpr uint8_t pldmErrorInvalidLength = 0x03;
+constexpr uint8_t pldmErrorNotReady = 0x04;
+constexpr uint8_t pldmErrorInvalidPldmType = 0x20;
+constexpr uint8_t pldmInvalidDataTransferHandle = 0x80;
+constexpr uint8_t pldmInvalidTransferOperationFlag = 0x81;
+constexpr uint8_t pldmInvalidTransferFlag = 0x82;
+constexpr uint8_t pldmBiosTableUnavailable = 0x83;
+constexpr uint8_t pldmInvalidBiosTableType = 0x85;
+constexpr uint8_t pldmBiosTableTagUnavailable = 0x86;
+constexpr uint8_t pldmInvalidBiosTableTagType = 0x87;
+constexpr uint8_t pldmUnspecifiedError = 0xff;
+
+constexpr uint8_t pldmHeaderLen = 3;
+constexpr uint8_t tableReqHeaderLen = 9;
+constexpr uint32_t finalTransferHandle = 0xffffffff;
+constexpr uint8_t tagTypeLen = 1;
+constexpr uint8_t tagRecordLen = 5;
+constexpr uint8_t bitsPerByte = 8;
+
+constexpr const char* committedDir = "/var/lib/ami-bios-table";
+constexpr uint32_t transferTimeoutSeconds = 20;
+
+constexpr size_t maxGetBlockData = 224;
+
+constexpr uint64_t maxTableSize = 1024ULL * 1024ULL;
+
+enum class TransferState : uint8_t
+{
+    idle = 0,
+    writing,
+    reading,
+};
+
+struct BiosTableXferState
+{
+    uint32_t handle = 0;
+    uint32_t offset = 0;
+    std::chrono::steady_clock::time_point lastActivity{};
+    TransferState state = TransferState::idle;
+    uint8_t instanceId = 0;
+};
+
+std::array<BiosTableXferState, tableTypeCount> g_biosXfer{};
+
+struct BiosTableResult
+{
+    ipmi::Cc cc = ipmi::ccSuccess;
+    std::vector<uint8_t> data;
+};
+
+const char* biosTableName(uint8_t tableType)
+{
+    switch (tableType)
+    {
+        case 0:
+            return "BIOSStringTable";
+        case 1:
+            return "BIOSAttributeTable";
+        case 2:
+            return "BIOSAttributeValueTable";
+        case 3:
+            return "BIOSAttributePendingValueTable";
+        case 4:
+            return "AMIOEMTable";
+        default:
+            return nullptr;
+    }
+}
+
+std::string biosCommittedPath(uint8_t tableType)
+{
+    const char* name = biosTableName(tableType);
+    if (name == nullptr)
+    {
+        return {};
+    }
+    return std::string(committedDir) + "/" + name + ".dat";
+}
+
+std::string biosStagingPath(uint8_t tableType)
+{
+    const char* name = biosTableName(tableType);
+    if (name == nullptr)
+    {
+        return {};
+    }
+    return std::string(committedDir) + "/" + name + ".tmp";
+}
+
+std::string biosTagsPath()
+{
+    return std::string(committedDir) + "/BiosTableTags.dat";
+}
+
+void biosEnsureDir()
+{
+    std::error_code ec;
+    if (std::filesystem::create_directories(committedDir, ec))
+    {
+        std::filesystem::permissions(
+            committedDir, std::filesystem::perms::owner_all,
+            std::filesystem::perm_options::replace, ec);
+    }
+    if (ec)
+    {
+        lg2::error("BIOS storage directory setup failed: {PATH}: {ERROR}",
+                   "PATH", committedDir, "ERROR", ec.message());
+    }
+}
+
+uintmax_t biosFileSize(const std::string& path)
+{
+    std::error_code ec;
+    uintmax_t sz = std::filesystem::file_size(path, ec);
+    return ec ? 0 : sz;
+}
+
+void biosExpireStale(uint8_t tableType)
+{
+    if (tableType >= tableTypeCount)
+    {
+        return;
+    }
+    BiosTableXferState& st = g_biosXfer[tableType];
+    if (st.state == TransferState::idle)
+    {
+        return;
+    }
+    auto idle = std::chrono::steady_clock::now() - st.lastActivity;
+    if (idle > std::chrono::seconds(transferTimeoutSeconds))
+    {
+        std::error_code ec;
+        std::filesystem::remove(biosStagingPath(tableType), ec);
+        if (st.state == TransferState::writing)
+        {
+            std::filesystem::remove(biosCommittedPath(tableType), ec);
+        }
+        st = BiosTableXferState{};
+    }
+}
+
+bool biosAppendStaging(uint8_t tableType, const uint8_t* data, size_t len,
+                       bool truncate)
+{
+    if (len > 0 && data == nullptr)
+    {
+        return false;
+    }
+    const std::string stagingPath = biosStagingPath(tableType);
+    biosEnsureDir();
+    auto mode = std::ios::binary | std::ios::out;
+    mode |= truncate ? std::ios::trunc : std::ios::app;
+    std::ofstream out(stagingPath, mode);
+    if (!out)
+    {
+        lg2::error("BIOS staging open failed: type {TYPE}, {PATH}", "TYPE",
+                   tableType, "PATH", stagingPath);
+        return false;
+    }
+    if (len)
+    {
+        out.write(reinterpret_cast<const char*>(data),
+                  static_cast<std::streamsize>(len));
+    }
+    out.flush();
+    if (!out.good())
+    {
+        lg2::error("BIOS staging write/flush failed: type {TYPE}, {PATH}",
+                   "TYPE", tableType, "PATH", stagingPath);
+    }
+    return out.good();
+}
+
+bool biosCommitStaging(uint8_t tableType)
+{
+    std::error_code ec;
+    const std::string committedPath = biosCommittedPath(tableType);
+    std::filesystem::rename(biosStagingPath(tableType), committedPath, ec);
+    if (ec)
+    {
+        lg2::error("BIOS table commit failed: type {TYPE}, {PATH}: {ERROR}",
+                   "TYPE", tableType, "PATH", committedPath, "ERROR",
+                   ec.message());
+    }
+    return !ec;
+}
+
+bool biosAppendOrReset(BiosTableXferState& st, uint8_t tableType,
+                       const uint8_t* data, size_t len, bool truncate)
+{
+    if (biosAppendStaging(tableType, data, len, truncate))
+    {
+        return true;
+    }
+    std::error_code ec;
+    std::filesystem::remove(biosStagingPath(tableType), ec);
+    st = BiosTableXferState{};
+    return false;
+}
+
+bool biosExceedsMaxSize(uint32_t currentOffset, size_t chunkLen)
+{
+    return static_cast<uint64_t>(currentOffset) + chunkLen > maxTableSize;
+}
+
+std::vector<uint8_t> biosReadBlock(const std::string& path, uint32_t offset,
+                                   size_t maxLen)
+{
+    std::vector<uint8_t> out;
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+    {
+        return out;
+    }
+    in.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    out.resize(maxLen);
+    in.read(reinterpret_cast<char*>(out.data()),
+            static_cast<std::streamsize>(maxLen));
+    out.resize(static_cast<size_t>(in.gcount()));
+    return out;
+}
+
+// DSP0240 5.2: multi-byte fields are little-endian
+uint32_t biosReadLe32(const uint8_t* p)
+{
+    uint32_t value = 0;
+    for (size_t i = 0; i < sizeof(value); ++i)
+    {
+        value |= static_cast<uint32_t>(p[i]) << (bitsPerByte * i);
+    }
+    return value;
+}
+
+uint32_t biosRandomHandle()
+{
+    std::random_device rd;
+    uint32_t handle;
+    do
+    {
+        handle = rd();
+    } while (handle == 0 || handle == finalTransferHandle);
+    return handle;
+}
+
+void biosAppendLe32(std::vector<uint8_t>& v, uint32_t value)
+{
+    for (size_t i = 0; i < sizeof(value); ++i)
+    {
+        v.push_back(static_cast<uint8_t>(value >> (bitsPerByte * i)));
+    }
+}
+
+std::vector<uint8_t> biosRespPrefix(uint8_t instance, uint8_t command,
+                                    uint8_t pldmCc)
+{
+    return {instance, pldmTypeBiosControlConfig, command, pldmCc};
+}
+
+BiosTableResult biosOk(std::vector<uint8_t> data)
+{
+    return BiosTableResult{ipmi::ccSuccess, std::move(data)};
+}
+
+BiosTableResult biosHandleGetTable(uint8_t instance,
+                                   const std::vector<uint8_t>& req)
+{
+    if (req.size() < tableReqHeaderLen)
+    {
+        return BiosTableResult{
+            ipmi::ccReqDataLenInvalid,
+            biosRespPrefix(instance, cmdGetBiosTable, pldmErrorInvalidLength)};
+    }
+    uint32_t dataTransferHandle = biosReadLe32(&req[3]);
+    uint8_t transferOperationFlag = req[7];
+    uint8_t tableType = req[8];
+
+    if (biosTableName(tableType) == nullptr)
+    {
+        return biosOk(biosRespPrefix(instance, cmdGetBiosTable,
+                                     pldmInvalidBiosTableType));
+    }
+    if (req.size() > tableReqHeaderLen)
+    {
+        return BiosTableResult{
+            ipmi::ccReqDataLenInvalid,
+            biosRespPrefix(instance, cmdGetBiosTable, pldmErrorInvalidLength)};
+    }
+    if (transferOperationFlag != transferOperationGetFirstPart &&
+        transferOperationFlag != transferOperationGetNextPart)
+    {
+        return biosOk(biosRespPrefix(instance, cmdGetBiosTable,
+                                     pldmInvalidTransferOperationFlag));
+    }
+
+    biosExpireStale(tableType);
+    BiosTableXferState& st = g_biosXfer[tableType];
+    if (st.state == TransferState::writing)
+    {
+        return biosOk(
+            biosRespPrefix(instance, cmdGetBiosTable, pldmErrorNotReady));
+    }
+
+    std::string path = biosCommittedPath(tableType);
+    uintmax_t total = biosFileSize(path);
+    if (total == 0)
+    {
+        return biosOk(biosRespPrefix(instance, cmdGetBiosTable,
+                                     pldmBiosTableUnavailable));
+    }
+
+    uint32_t offset = 0;
+    if (transferOperationFlag == transferOperationGetFirstPart)
+    {
+        if (dataTransferHandle != 0)
+        {
+            return biosOk(biosRespPrefix(instance, cmdGetBiosTable,
+                                         pldmInvalidDataTransferHandle));
+        }
+        offset = 0;
+    }
+    else
+    {
+        if (st.instanceId != instance)
+        {
+            return biosOk(
+                biosRespPrefix(instance, cmdGetBiosTable, pldmErrorGeneric));
+        }
+        if (st.state != TransferState::reading ||
+            st.handle != dataTransferHandle)
+        {
+            return biosOk(biosRespPrefix(instance, cmdGetBiosTable,
+                                         pldmInvalidDataTransferHandle));
+        }
+        offset = st.offset;
+    }
+
+    std::vector<uint8_t> data = biosReadBlock(path, offset, maxGetBlockData);
+    uint32_t nextOffset = offset + static_cast<uint32_t>(data.size());
+    bool lastBlock = nextOffset >= total;
+
+    uint8_t transferFlag;
+    uint32_t nextHandle;
+    if (transferOperationFlag == transferOperationGetFirstPart)
+    {
+        transferFlag = lastBlock ? transferFlagStartAndEnd : transferFlagStart;
+    }
+    else
+    {
+        transferFlag = lastBlock ? transferFlagEnd : transferFlagMiddle;
+    }
+
+    if (lastBlock)
+    {
+        nextHandle = finalTransferHandle;
+        st = BiosTableXferState{};
+    }
+    else
+    {
+        nextHandle = biosRandomHandle();
+        st.state = TransferState::reading;
+        st.handle = nextHandle;
+        st.instanceId = instance;
+        st.offset = nextOffset;
+        st.lastActivity = std::chrono::steady_clock::now();
+    }
+
+    std::vector<uint8_t> resp =
+        biosRespPrefix(instance, cmdGetBiosTable, pldmSuccess);
+    biosAppendLe32(resp, nextHandle);
+    resp.push_back(transferFlag);
+    resp.insert(resp.end(), data.begin(), data.end());
+    return biosOk(std::move(resp));
+}
+
+BiosTableResult biosHandleSetTable(uint8_t instance,
+                                   const std::vector<uint8_t>& req)
+{
+    if (req.size() < tableReqHeaderLen)
+    {
+        return BiosTableResult{
+            ipmi::ccReqDataLenInvalid,
+            biosRespPrefix(instance, cmdSetBiosTable, pldmErrorInvalidLength)};
+    }
+    uint32_t dataTransferHandle = biosReadLe32(&req[3]);
+    uint8_t transferFlag = req[7];
+    uint8_t tableType = req[8];
+    const uint8_t* chunk = req.data() + tableReqHeaderLen;
+    size_t chunkLen = req.size() - tableReqHeaderLen;
+
+    if (biosTableName(tableType) == nullptr)
+    {
+        return biosOk(biosRespPrefix(instance, cmdSetBiosTable,
+                                     pldmInvalidBiosTableType));
+    }
+    if (transferFlag != transferFlagStart &&
+        transferFlag != transferFlagMiddle && transferFlag != transferFlagEnd &&
+        transferFlag != transferFlagStartAndEnd)
+    {
+        return biosOk(
+            biosRespPrefix(instance, cmdSetBiosTable, pldmInvalidTransferFlag));
+    }
+
+    biosExpireStale(tableType);
+    BiosTableXferState& st = g_biosXfer[tableType];
+    if (st.state == TransferState::reading)
+    {
+        return biosOk(
+            biosRespPrefix(instance, cmdSetBiosTable, pldmErrorNotReady));
+    }
+
+    uint32_t nextHandle = 0;
+
+    if (transferFlag == transferFlagStartAndEnd)
+    {
+        if (st.state != TransferState::idle)
+        {
+            return biosOk(biosRespPrefix(instance, cmdSetBiosTable,
+                                         pldmInvalidTransferFlag));
+        }
+        if (biosExceedsMaxSize(0, chunkLen))
+        {
+            return biosOk(biosRespPrefix(instance, cmdSetBiosTable,
+                                         pldmErrorInvalidLength));
+        }
+        if (!biosAppendOrReset(st, tableType, chunk, chunkLen, true))
+        {
+            return biosOk(biosRespPrefix(instance, cmdSetBiosTable,
+                                         pldmErrorInvalidData));
+        }
+        if (!biosCommitStaging(tableType))
+        {
+            return BiosTableResult{ipmi::ccUnspecifiedError,
+                                   biosRespPrefix(instance, cmdSetBiosTable,
+                                                  pldmUnspecifiedError)};
+        }
+        st = BiosTableXferState{};
+    }
+    else if (transferFlag == transferFlagStart)
+    {
+        if (st.state != TransferState::idle)
+        {
+            return biosOk(biosRespPrefix(instance, cmdSetBiosTable,
+                                         pldmInvalidTransferFlag));
+        }
+        if (dataTransferHandle != 0)
+        {
+            return biosOk(biosRespPrefix(instance, cmdSetBiosTable,
+                                         pldmInvalidDataTransferHandle));
+        }
+        if (biosExceedsMaxSize(0, chunkLen))
+        {
+            return biosOk(biosRespPrefix(instance, cmdSetBiosTable,
+                                         pldmErrorInvalidLength));
+        }
+        if (!biosAppendOrReset(st, tableType, chunk, chunkLen, true))
+        {
+            return biosOk(biosRespPrefix(instance, cmdSetBiosTable,
+                                         pldmErrorInvalidData));
+        }
+        st.state = TransferState::writing;
+        st.offset = static_cast<uint32_t>(chunkLen);
+        st.handle = biosRandomHandle();
+        st.instanceId = instance;
+        st.lastActivity = std::chrono::steady_clock::now();
+        nextHandle = st.handle;
+    }
+    else if (transferFlag == transferFlagMiddle)
+    {
+        if (st.state != TransferState::writing)
+        {
+            return biosOk(biosRespPrefix(instance, cmdSetBiosTable,
+                                         pldmInvalidTransferFlag));
+        }
+        if (st.instanceId != instance)
+        {
+            return biosOk(
+                biosRespPrefix(instance, cmdSetBiosTable, pldmErrorGeneric));
+        }
+        if (st.handle != dataTransferHandle)
+        {
+            return biosOk(biosRespPrefix(instance, cmdSetBiosTable,
+                                         pldmInvalidDataTransferHandle));
+        }
+        if (biosExceedsMaxSize(st.offset, chunkLen))
+        {
+            std::error_code ec;
+            std::filesystem::remove(biosStagingPath(tableType), ec);
+            st = BiosTableXferState{};
+            return biosOk(biosRespPrefix(instance, cmdSetBiosTable,
+                                         pldmErrorInvalidLength));
+        }
+        if (!biosAppendOrReset(st, tableType, chunk, chunkLen, false))
+        {
+            return biosOk(biosRespPrefix(instance, cmdSetBiosTable,
+                                         pldmErrorInvalidData));
+        }
+        st.offset += static_cast<uint32_t>(chunkLen);
+        st.handle = biosRandomHandle();
+        st.lastActivity = std::chrono::steady_clock::now();
+        nextHandle = st.handle;
+    }
+    else
+    {
+        if (st.state != TransferState::writing)
+        {
+            return biosOk(biosRespPrefix(instance, cmdSetBiosTable,
+                                         pldmInvalidTransferOperationFlag));
+        }
+        if (st.instanceId != instance)
+        {
+            return biosOk(
+                biosRespPrefix(instance, cmdSetBiosTable, pldmErrorGeneric));
+        }
+        if (st.handle != dataTransferHandle)
+        {
+            return biosOk(biosRespPrefix(instance, cmdSetBiosTable,
+                                         pldmInvalidDataTransferHandle));
+        }
+        if (biosExceedsMaxSize(st.offset, chunkLen))
+        {
+            std::error_code ec;
+            std::filesystem::remove(biosStagingPath(tableType), ec);
+            st = BiosTableXferState{};
+            return biosOk(biosRespPrefix(instance, cmdSetBiosTable,
+                                         pldmErrorInvalidLength));
+        }
+        if (!biosAppendOrReset(st, tableType, chunk, chunkLen, false))
+        {
+            return biosOk(biosRespPrefix(instance, cmdSetBiosTable,
+                                         pldmErrorInvalidData));
+        }
+        if (!biosCommitStaging(tableType))
+        {
+            return BiosTableResult{ipmi::ccUnspecifiedError,
+                                   biosRespPrefix(instance, cmdSetBiosTable,
+                                                  pldmUnspecifiedError)};
+        }
+        st = BiosTableXferState{};
+    }
+
+    std::vector<uint8_t> resp =
+        biosRespPrefix(instance, cmdSetBiosTable, pldmSuccess);
+    biosAppendLe32(resp, nextHandle);
+    return biosOk(std::move(resp));
+}
+
+bool biosTagsFileValid()
+{
+    std::ifstream in(biosTagsPath(), std::ios::binary);
+    uint8_t count = 0;
+    in.read(reinterpret_cast<char*>(&count), 1);
+    return in.gcount() == 1 && count <= tableTypeCount &&
+           biosFileSize(biosTagsPath()) == 1u + count * tagRecordLen;
+}
+
+std::map<uint8_t, uint32_t> biosLoadTags()
+{
+    std::map<uint8_t, uint32_t> tags;
+    if (!biosTagsFileValid())
+    {
+        return tags;
+    }
+    std::ifstream in(biosTagsPath(), std::ios::binary);
+    if (!in)
+    {
+        return tags;
+    }
+    uint8_t count = 0;
+    in.read(reinterpret_cast<char*>(&count), 1);
+    for (uint8_t i = 0; i < count && in; ++i)
+    {
+        uint8_t rec[tagRecordLen];
+        in.read(reinterpret_cast<char*>(rec), tagRecordLen);
+        if (in.gcount() != tagRecordLen)
+        {
+            break;
+        }
+        tags[rec[0]] = biosReadLe32(&rec[1]);
+    }
+    return tags;
+}
+
+uint8_t biosStoredTagCount()
+{
+    std::ifstream in(biosTagsPath(), std::ios::binary);
+    if (!in)
+    {
+        return 0;
+    }
+    uint8_t count = 0;
+    in.read(reinterpret_cast<char*>(&count), 1);
+    return in.gcount() == 1 ? count : 0;
+}
+
+bool biosStoreTags(const std::map<uint8_t, uint32_t>& tags)
+{
+    biosEnsureDir();
+    std::string tmp = biosTagsPath() + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out)
+        {
+            lg2::error("BIOS tags staging open failed: {PATH}", "PATH", tmp);
+            return false;
+        }
+        uint8_t count = static_cast<uint8_t>(tags.size());
+        out.write(reinterpret_cast<const char*>(&count), 1);
+        for (const auto& [type, tag] : tags)
+        {
+            out.write(reinterpret_cast<const char*>(&type), 1);
+            std::vector<uint8_t> le;
+            biosAppendLe32(le, tag);
+            out.write(reinterpret_cast<const char*>(le.data()),
+                      static_cast<std::streamsize>(le.size()));
+        }
+        out.flush();
+        if (!out.good())
+        {
+            lg2::error("BIOS tags write/flush failed: {PATH}", "PATH", tmp);
+            return false;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, biosTagsPath(), ec);
+    if (ec)
+    {
+        lg2::error("BIOS tags commit failed: {PATH}: {ERROR}", "PATH",
+                   biosTagsPath(), "ERROR", ec.message());
+    }
+    return !ec;
+}
+
+bool biosTagRequestSizeValid(const std::vector<uint8_t>& req, size_t entryLen)
+{
+    if (req.size() < pldmHeaderLen + 1u)
+    {
+        return false;
+    }
+    size_t count = req[pldmHeaderLen];
+    return req.size() == pldmHeaderLen + 1u + count * entryLen;
+}
+
+BiosTableResult biosHandleGetTags(uint8_t instance,
+                                  const std::vector<uint8_t>& req)
+{
+    if (!biosTagRequestSizeValid(req, tagTypeLen))
+    {
+        return BiosTableResult{
+            ipmi::ccReqDataLenInvalid,
+            biosRespPrefix(instance, cmdGetBiosTableTags, pldmErrorGeneric)};
+    }
+    uint8_t count = req[pldmHeaderLen];
+    if (count == 0)
+    {
+        return biosOk(biosRespPrefix(instance, cmdGetBiosTableTags,
+                                     pldmBiosTableTagUnavailable));
+    }
+    if (!biosTagsFileValid())
+    {
+        return biosOk(biosRespPrefix(instance, cmdGetBiosTableTags,
+                                     pldmBiosTableTagUnavailable));
+    }
+    if (biosStoredTagCount() < count)
+    {
+        return biosOk(biosRespPrefix(instance, cmdGetBiosTableTags,
+                                     pldmErrorInvalidData));
+    }
+
+    std::map<uint8_t, uint32_t> tags = biosLoadTags();
+    std::vector<uint8_t> found;
+    for (uint8_t i = 0; i < count; ++i)
+    {
+        uint8_t type = req[pldmHeaderLen + 1 + i];
+        if (biosTableName(type) == nullptr)
+        {
+            return biosOk(biosRespPrefix(instance, cmdGetBiosTableTags,
+                                         pldmInvalidBiosTableTagType));
+        }
+        auto it = tags.find(type);
+        if (it != tags.end())
+        {
+            biosAppendLe32(found, it->second);
+        }
+    }
+
+    size_t foundCount = found.size() / sizeof(uint32_t);
+    uint8_t pldmCc;
+    if (foundCount == count)
+    {
+        pldmCc = pldmSuccess;
+    }
+    else
+    {
+        pldmCc = pldmBiosTableTagUnavailable;
+    }
+    std::vector<uint8_t> resp =
+        biosRespPrefix(instance, cmdGetBiosTableTags, pldmCc);
+    if (foundCount != 0)
+    {
+        resp.insert(resp.end(), found.begin(), found.end());
+    }
+    return biosOk(std::move(resp));
+}
+
+BiosTableResult biosHandleSetTags(uint8_t instance,
+                                  const std::vector<uint8_t>& req)
+{
+    if (!biosTagRequestSizeValid(req, tagRecordLen))
+    {
+        return BiosTableResult{
+            ipmi::ccReqDataLenInvalid,
+            biosRespPrefix(instance, cmdSetBiosTableTags, pldmErrorGeneric)};
+    }
+    uint8_t count = req[pldmHeaderLen];
+    if (count == 0)
+    {
+        return biosOk(biosRespPrefix(instance, cmdSetBiosTableTags,
+                                     pldmInvalidBiosTableTagType));
+    }
+
+    std::map<uint8_t, uint32_t> tags = biosLoadTags();
+    size_t pos = pldmHeaderLen + 1;
+    for (uint8_t i = 0; i < count; ++i)
+    {
+        uint8_t type = req[pos];
+        if (biosTableName(type) == nullptr)
+        {
+            return biosOk(biosRespPrefix(instance, cmdSetBiosTableTags,
+                                         pldmInvalidBiosTableTagType));
+        }
+        tags[type] = biosReadLe32(&req[pos + 1]);
+        pos += tagRecordLen;
+    }
+    if (!biosStoreTags(tags))
+    {
+        return biosOk(biosRespPrefix(instance, cmdSetBiosTableTags,
+                                     pldmInvalidBiosTableTagType));
+    }
+    return biosOk(biosRespPrefix(instance, cmdSetBiosTableTags, pldmSuccess));
+}
+
+ipmi::RspType<std::vector<uint8_t>> ipmiOEMSendPldmMessage(
+    std::vector<uint8_t> req)
+{
+    if (req.size() < pldmHeaderLen)
+    {
+        return ipmi::response(ipmi::ccReqDataLenInvalid,
+                              biosRespPrefix(0, 0, pldmErrorInvalidLength));
+    }
+    uint8_t byte0 = req[0];
+    uint8_t byte1 = req[1];
+    uint8_t command = req[2];
+    uint8_t instance = byte0 & pldmInstanceRespMask;
+
+    if ((byte0 & pldmRequestBit) == 0)
+    {
+        return ipmi::responseSuccess(
+            biosRespPrefix(instance, command, pldmErrorGeneric));
+    }
+    if ((byte1 & pldmTypeMask) != pldmTypeBiosControlConfig)
+    {
+        return ipmi::responseSuccess(
+            biosRespPrefix(instance, command, pldmErrorInvalidPldmType));
+    }
+    if ((byte1 & pldmHdrVersionMask) != 0)
+    {
+        return ipmi::responseSuccess(
+            biosRespPrefix(instance, command, pldmErrorInvalidData));
+    }
+
+    BiosTableResult result;
+    switch (command)
+    {
+        case cmdGetBiosTable:
+            result = biosHandleGetTable(instance, req);
+            break;
+        case cmdSetBiosTable:
+            result = biosHandleSetTable(instance, req);
+            break;
+        case cmdGetBiosTableTags:
+            result = biosHandleGetTags(instance, req);
+            break;
+        case cmdSetBiosTableTags:
+            result = biosHandleSetTags(instance, req);
+            break;
+        default:
+            result =
+                biosOk(biosRespPrefix(instance, command, pldmErrorInvalidData));
+            break;
+    }
+    return ipmi::response(result.cc, result.data);
+}
+
 static void registerOEMFunctions(void)
 {
     if constexpr (debug)
@@ -9037,6 +10552,13 @@ static void registerOEMFunctions(void)
                     ami::general::cmdOEMSetTimezone, Privilege::User,
                     ipmiOEMSetTimezone);
 
+    registerHandler(prioOemBase, ami::netFnGeneral,
+                    ami::general::cmdSetNTPConfig, Privilege::Admin,
+                    ipmiOEMSetNTPConfig);
+    registerHandler(prioOemBase, ami::netFnGeneral,
+                    ami::general::cmdGetNTPConfig, Privilege::User,
+                    ipmiOEMGetNTPConfig);
+
     // <Get USB Description>
     log<level::NOTICE>(
         "Registering ", entry("NetFn:[%02Xh], ", ipmi::intel::netFnOem),
@@ -9168,6 +10690,10 @@ static void registerOEMFunctions(void)
                     ami::general::cmdOEMClearSessionInfo, Privilege::Admin,
                     ipmiOEMClearSessionInfo);
 
+    registerHandler(prioOemBase, ami::netFnGeneral,
+                    ami::general::cmdOEMSendPldmMessage, Privilege::User,
+                    ipmiOEMSendPldmMessage);
+
     // <Set Extlog Configurations>
     registerHandler(prioOemBase, ami::netFnGeneral,
                     ami::general::cmdOEMSetExtlogConfigs, Privilege::Admin,
@@ -9227,6 +10753,16 @@ static void registerOEMFunctions(void)
                     ami::general::cmdGetFWUpdateApplyTime, Privilege::User,
                     ipmiOEMGetFWUpdateApplyTime);
 
+    // <Set BMC Auto Recovery Info>
+    registerHandler(prioOemBase, ami::netFnGeneral,
+                    ami::general::cmdSetRecoveryInfo, Privilege::Admin,
+                    ipmiOEMSetRecoveryInfo);
+
+    // <Get BMC Auto Recovery Info>
+    registerHandler(prioOemBase, ami::netFnGeneral,
+                    ami::general::cmdGetRecoveryInfo, Privilege::Admin,
+                    ipmiOEMGetRecoveryInfo);
+
     // <Add Extended SEL data>
     registerHandler(prioOemBase, ami::netFnGeneral,
                     ami::general::cmdOEMAddExtendedSel, Privilege::Admin,
@@ -9241,6 +10777,11 @@ static void registerOEMFunctions(void)
     registerHandler(prioOemBase, ami::netFnGeneral,
                     ami::general::cmdOEMGetPartialExtendedSel, Privilege::Admin,
                     ipmiOemExtendedGetPartialSELEntry);
+
+    // <Restore to Factory Default and Reboot>
+    registerHandler(prioOemBase, ami::netFnGeneral,
+                    ami::general::cmdOEMRestoreToDefaults, Privilege::Admin,
+                    ipmiOEMRestoreToDefaults);
 }
 
 } // namespace ipmi
