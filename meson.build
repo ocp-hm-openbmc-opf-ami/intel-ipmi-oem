@@ -30,6 +30,7 @@ feature_map = {
     'using-entity-manager-decorators': '-DUSING_ENTITY_MANAGER_DECORATORS',
     'apisensor': '-DFEATURE_APISENSOR_SUPPORT',
     'static-sensor-number': '-DFEATURE_STATIC_SENSOR_NUMBER',
+    'block-pldm-sensor': '-DBLOCK_PLDM_SERVICE_SENSOR'
 }
 
 if get_option('non-intel-platforms').disabled()

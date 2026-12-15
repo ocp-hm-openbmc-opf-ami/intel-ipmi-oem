@@ -234,8 +234,14 @@ inline static void filterSensors(SensorSubTree& subtree)
                        [](SensorSubTree::value_type& kv) {
                            auto& [_, serviceToIfaces] = kv;
 
+#ifdef BLOCK_PLDM_SERVICE_SENSOR
+                           static std::array<const char*, 2> serviceFilter = {
+                               "xyz.openbmc_project.Pmt",
+                               "xyz.openbmc_project.PLDM"};
+#else
                            static std::array<const char*, 1> serviceFilter = {
                                "xyz.openbmc_project.Pmt"};
+#endif
 
                            for (const char* service : serviceFilter)
                            {
@@ -246,6 +252,7 @@ inline static void filterSensors(SensorSubTree& subtree)
                        }),
         subtree.end());
 }
+
 inline static uint16_t getSensorSubtree(std::shared_ptr<SensorSubTree>& subtree)
 {
     static std::shared_ptr<SensorSubTree> sensorTreePtr;

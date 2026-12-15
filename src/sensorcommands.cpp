@@ -3486,17 +3486,42 @@ ipmi::RspType<uint8_t,             // ParameterVersion
                     ipmi::getDbusProperty(*dbus, pefBus, objPath,
                                           alertPolicyTableIntf,
                                           "AlertStingkey"));
+                auto enableAlertArray = std::get<std::vector<uint8_t>>(
+                    ipmi::getDbusProperty(*dbus, pefBus, objPath,
+                                          alertPolicyTableIntf, "EnableAlert"));
+                auto policyActionArray = std::get<std::vector<uint8_t>>(
+                    ipmi::getDbusProperty(*dbus, pefBus, objPath,
+                                          alertPolicyTableIntf,
+                                          "PolicyAction"));
+                auto destinationSelArray = std::get<std::vector<uint8_t>>(
+                    ipmi::getDbusProperty(*dbus, pefBus, objPath,
+                                          alertPolicyTableIntf,
+                                          "DestinationSel"));
 
                 if (arrayIndex >= alertNumArray.size() ||
                     arrayIndex >= channelDestSelArray.size() ||
-                    arrayIndex >= alertStingkeyArray.size())
+                    arrayIndex >= alertStingkeyArray.size() ||
+                    arrayIndex >= enableAlertArray.size() ||
+                    arrayIndex >= policyActionArray.size() ||
+                    arrayIndex >= destinationSelArray.size())
                 {
                     return ipmi::responseParmOutOfRange();
                 }
 
+                // IPMI spec Table 17: byte 1 = [7:4] policy number,
+                // [3] enable, [2:0] policy; byte 2 = [7:4] channel,
+                // [3:0] destination selector.
+                uint8_t policyByte = static_cast<uint8_t>(
+                    ((alertNumArray[arrayIndex] & 0x0F) << 4) |
+                    ((enableAlertArray[arrayIndex] & 0x01) << 3) |
+                    (policyActionArray[arrayIndex] & policyActionMask));
+                uint8_t channelDestByte = static_cast<uint8_t>(
+                    ((channelDestSelArray[arrayIndex] & 0x0F) << 4) |
+                    (destinationSelArray[arrayIndex] & 0x0F));
+
                 paraDataByte.push_back(setSelector);
-                paraDataByte.push_back(alertNumArray[arrayIndex]);
-                paraDataByte.push_back(channelDestSelArray[arrayIndex]);
+                paraDataByte.push_back(policyByte);
+                paraDataByte.push_back(channelDestByte);
                 paraDataByte.push_back(alertStingkeyArray[arrayIndex]);
             }
             catch (std::exception& e)
@@ -3858,9 +3883,61 @@ ipmi::RspType<> ipmiPefSetConfParamCmd(uint8_t ParamSelector,
                 ensureSize(eventData3Cmp2);
                 ensureSize(eventData1OffsetMask);
 
+                // The filter type can't be changed by software
+                const uint8_t currentConfig = filterConfig[arrayIndex];
+                if (((entryData.at(1) ^ currentConfig) &
+                     filterConfigTypeMask) != 0)
+                {
+                    lg2::error(
+                        "Filter type change rejected for EventFilterTable entry {SEL}",
+                        "SEL", setSel);
+                    return ipmi::responseInvalidFieldRequest();
+                }
+
+                // On a manufacturer pre-configured filter software may only
+                // enable/disable, so every other field has to match the
+                // current entry. The enable bit (entryData[1]) is not applied
+                // by this parameter, use parameter 7 to change it.
+                if ((currentConfig & filterConfigTypeMask) ==
+                    filterConfigPreconfigured)
+                {
+                    const uint16_t currentOffsetMask =
+                        eventData1OffsetMask[arrayIndex];
+                    const std::array<uint8_t, 19> currentFields = {
+                        evtFilterAction[arrayIndex],
+                        alertPolicyNum[arrayIndex],
+                        eventSeverity[arrayIndex],
+                        genIDByte1[arrayIndex],
+                        genIDByte2[arrayIndex],
+                        sensorType[arrayIndex],
+                        sensorNum[arrayIndex],
+                        eventTrigger[arrayIndex],
+                        static_cast<uint8_t>(currentOffsetMask >> 8),
+                        static_cast<uint8_t>(currentOffsetMask & 0xFF),
+                        eventData1ANDMask[arrayIndex],
+                        eventData1Cmp1[arrayIndex],
+                        eventData1Cmp2[arrayIndex],
+                        eventData2ANDMask[arrayIndex],
+                        eventData2Cmp1[arrayIndex],
+                        eventData2Cmp2[arrayIndex],
+                        eventData3ANDMask[arrayIndex],
+                        eventData3Cmp1[arrayIndex],
+                        eventData3Cmp2[arrayIndex],
+                    };
+                    if (!std::equal(currentFields.begin(), currentFields.end(),
+                                    entryData.begin() + 2))
+                    {
+                        lg2::error(
+                            "EventFilterTable entry {SEL} is manufacturer pre-configured, only enable/disable is allowed",
+                            "SEL", setSel);
+                        return ipmi::responseInvalidFieldRequest();
+                    }
+                }
+
                 // Update the specific index
                 // Note: FilterConfig (entryData[1]) is kept as-is from current
                 // value
+                filterConfig[arrayIndex] = entryData.at(1);
                 evtFilterAction[arrayIndex] = entryData.at(2);
                 alertPolicyNum[arrayIndex] = entryData.at(3);
                 eventSeverity[arrayIndex] = entryData.at(4);
@@ -3871,8 +3948,8 @@ ipmi::RspType<> ipmiPefSetConfParamCmd(uint8_t ParamSelector,
                 eventTrigger[arrayIndex] = entryData.at(9);
 
                 uint16_t offsetMask =
-                    (static_cast<uint16_t>(entryData.at(10)) << 8) |
-                    static_cast<uint16_t>(entryData.at(11));
+                    (static_cast<uint16_t>(entryData.at(10)) |
+                     (static_cast<uint16_t>(entryData.at(11)) << 8));
                 eventData1OffsetMask[arrayIndex] = offsetMask;
 
                 eventData1ANDMask[arrayIndex] = entryData.at(12);
@@ -3975,6 +4052,22 @@ ipmi::RspType<> ipmiPefSetConfParamCmd(uint8_t ParamSelector,
                                           eventFilterTableIntf,
                                           "FilterConfig"));
 
+                // The filter type can't be changed, only enable/disable. A
+                // slot that doesn't exist yet is software configurable, so an
+                // entry can't be created with the pre-configured type either.
+                const uint8_t currentConfig =
+                    arrayIndex < filterConfigArray.size()
+                        ? filterConfigArray[arrayIndex]
+                        : 0;
+                if (((entryData.at(1) ^ currentConfig) &
+                     filterConfigTypeMask) != 0)
+                {
+                    lg2::error(
+                        "FilterConfig type change not allowed for entry {SEL}",
+                        "SEL", setSel);
+                    return ipmi::responseInvalidFieldRequest();
+                }
+
                 if (arrayIndex >= filterConfigArray.size())
                 {
                     filterConfigArray.resize(arrayIndex + 1);
@@ -4013,8 +4106,7 @@ ipmi::RspType<> ipmiPefSetConfParamCmd(uint8_t ParamSelector,
             }
 
             if ((entryData.at(0) & reserveBit1) == reserveBit1 ||
-                ((entryData.at(1) & numAlertPolicyEntry) > 4) ||
-                ((entryData.at(1) & pefControlValue) == 0))
+                ((entryData.at(1) & policyActionMask) > 4))
             {
                 return ipmi::responseInvalidFieldRequest();
             }
@@ -4040,24 +4132,58 @@ ipmi::RspType<> ipmiPefSetConfParamCmd(uint8_t ParamSelector,
                     ipmi::getDbusProperty(*dbus, pefBus, objPath,
                                           alertPolicyTableIntf,
                                           "AlertStingkey"));
+                auto enableAlertArray = std::get<std::vector<uint8_t>>(
+                    ipmi::getDbusProperty(*dbus, pefBus, objPath,
+                                          alertPolicyTableIntf, "EnableAlert"));
+                auto policyActionArray = std::get<std::vector<uint8_t>>(
+                    ipmi::getDbusProperty(*dbus, pefBus, objPath,
+                                          alertPolicyTableIntf,
+                                          "PolicyAction"));
+                auto destinationSelArray = std::get<std::vector<uint8_t>>(
+                    ipmi::getDbusProperty(*dbus, pefBus, objPath,
+                                          alertPolicyTableIntf,
+                                          "DestinationSel"));
 
-                if (arrayIndex >= alertNumArray.size())
-                    alertNumArray.resize(arrayIndex + 1);
-                if (arrayIndex >= channelDestSelArray.size())
-                    channelDestSelArray.resize(arrayIndex + 1);
-                if (arrayIndex >= alertStingkeyArray.size())
-                    alertStingkeyArray.resize(arrayIndex + 1);
+                for (auto* arr : {&alertNumArray, &channelDestSelArray,
+                                  &alertStingkeyArray, &enableAlertArray,
+                                  &policyActionArray, &destinationSelArray})
+                {
+                    if (arrayIndex >= arr->size())
+                    {
+                        arr->resize(arrayIndex + 1);
+                    }
+                }
 
-                alertNumArray[arrayIndex] = entryData.at(1);
-                channelDestSelArray[arrayIndex] = entryData.at(2);
+                // IPMI spec Table 17: byte 1 = [7:4] policy number,
+                // [3] enable, [2:0] policy; byte 2 = [7:4] channel,
+                // [3:0] destination selector.
+                const uint8_t policyByte = entryData.at(1);
+                const uint8_t channelDestByte = entryData.at(2);
+                alertNumArray[arrayIndex] = (policyByte >> 4) & 0x0F;
+                enableAlertArray[arrayIndex] = (policyByte >> 3) & 0x01;
+                policyActionArray[arrayIndex] = policyByte & policyActionMask;
+                channelDestSelArray[arrayIndex] = (channelDestByte >> 4) & 0x0F;
+                destinationSelArray[arrayIndex] = channelDestByte & 0x0F;
                 alertStingkeyArray[arrayIndex] = entryData.at(3);
 
+                // ChannelNo is written first because it is the property most
+                // likely to be rejected (must map to a LAN interface), which
+                // avoids leaving a partially updated entry.
+                ipmi::setDbusProperty(*dbus, pefBus, objPath,
+                                      alertPolicyTableIntf, "ChannelNo",
+                                      channelDestSelArray);
+                ipmi::setDbusProperty(*dbus, pefBus, objPath,
+                                      alertPolicyTableIntf, "DestinationSel",
+                                      destinationSelArray);
                 ipmi::setDbusProperty(*dbus, pefBus, objPath,
                                       alertPolicyTableIntf,
                                       "AlertPolicyGroupNum", alertNumArray);
                 ipmi::setDbusProperty(*dbus, pefBus, objPath,
-                                      alertPolicyTableIntf, "ChannelNo",
-                                      channelDestSelArray);
+                                      alertPolicyTableIntf, "EnableAlert",
+                                      enableAlertArray);
+                ipmi::setDbusProperty(*dbus, pefBus, objPath,
+                                      alertPolicyTableIntf, "PolicyAction",
+                                      policyActionArray);
                 ipmi::setDbusProperty(*dbus, pefBus, objPath,
                                       alertPolicyTableIntf, "AlertStingkey",
                                       alertStingkeyArray);
