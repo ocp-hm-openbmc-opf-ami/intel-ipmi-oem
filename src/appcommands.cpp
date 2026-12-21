@@ -49,7 +49,7 @@ static constexpr const char* associationIntf =
 static constexpr const char* softwareBmcFunctionalPath =
     "/xyz/openbmc_project/software/bmc/functional";
 static constexpr const char* softwareFunctionalPath =
-    "/xyz/openbmc_project/software/functional";
+    "/xyz/openbmc_project/software/bmc/functional";
 
 static constexpr const char* currentBmcStateProp = "CurrentBMCState";
 static constexpr const char* bmcStateReadyStr =
@@ -72,7 +72,7 @@ int initBMCDeviceState(ipmi::Context::ptr ctx)
         return -1;
     }
 
-    // BMC state may change runtime while doing firmware udpate.
+    // BMC state may change runtime while doing firmware update.
     // Register for property change signal to update state.
     bmcStateChangedSignal = std::make_unique<sdbusplus::bus::match_t>(
         *(ctx->bus),
@@ -234,10 +234,13 @@ std::optional<MetaRevision> convertIntelVersion(std::string& s)
 
     auto fillRev = [&](const std::string& platform, int majIdx, int minIdx,
                        int buildIdx, int hashIdx,
-                       int metaIdx) -> std::optional<MetaRevision> {
+                       int metaIdx,
+                       std::optional<int> majorOverride = std::nullopt)
+        -> std::optional<MetaRevision> {
         try
         {
-            int major = std::stoi(results[majIdx]);
+            int major =
+                majorOverride ? *majorOverride : std::stoi(results[majIdx]);
             int minor = std::stoi(results[minIdx]);
             int buildNo = std::stoi(results[buildIdx]);
 
@@ -301,7 +304,10 @@ std::optional<MetaRevision> convertIntelVersion(std::string& s)
     {
         if (results.size() == intelVersionMatchCount)
         {
-            return fillRev(results[1], 2, 3, 4, 6, 5);
+            std::string majorVer = results[2].str();
+            // Take only the last two digits of the major version
+            int majorVal = std::stoi(majorVer.substr(majorVer.size() - 2));
+            return fillRev(results[1], 2, 3, 4, 6, 5, majorVal);
         }
     }
 
@@ -375,15 +381,30 @@ ipmi::RspType<std::array<uint8_t, 16>> ipmiAppGetSystemGuid(
 {
     static constexpr auto uuidInterface = "xyz.openbmc_project.Common.UUID";
     static constexpr auto uuidProperty = "UUID";
-    // Dynamically discover the object implementing the system UUID
+    static constexpr auto uuidSubtree = "/xyz/openbmc_project/control/host0";
+    static constexpr auto uuidMatch = "systemGUID";
+    // Get the DBus object implementing the UUID interface
     ipmi::DbusObjectInfo objectInfo{};
-    boost::system::error_code ec = ipmi::getDbusObject(
-        ctx, uuidInterface, "/xyz/openbmc_project/control", "systemGUID",
-        objectInfo);
+    boost::system::error_code ec =
+        ipmi::getDbusObject(ctx, uuidInterface, uuidSubtree, uuidMatch,
+                            objectInfo);
+
+    if (ec)
+    {
+        ec = ipmi::getDbusObject(ctx, uuidInterface,
+                                 "/xyz/openbmc_project/control", uuidMatch,
+                                 objectInfo);
+    }
+
+    if (ec)
+    {
+        // The UUID object may be hosted at the upstream inventory path.
+        ec = ipmi::getDbusObject(ctx, uuidInterface, objectInfo);
+    }
 
     if (ec.value())
     {
-        lg2::error("Failed to find System UUID object, "
+        lg2::error("Failed to locate System UUID object, "
                    "interface: {INTERFACE}, error: {ERROR}",
                    "INTERFACE", uuidInterface, "ERROR", ec.message());
         return ipmi::responseUnspecifiedError();
